@@ -33,7 +33,7 @@ cd lg-debloat
 powershell -ExecutionPolicy Bypass -File .\requirements.ps1 --host tv
 ```
 
-**Linux:** Debian/Ubuntu, Fedora, Arch or openSUSE (sudo/root required):
+**Linux** (Debian/Ubuntu, Fedora, Arch or openSUSE; sudo/root required) **or macOS:**
 
 ```sh
 sh requirements.sh --host tv
@@ -41,7 +41,9 @@ sh requirements.sh --host tv
 
 Both install Python 3.9+, Git, OpenSSH client, Node.js/npm and webOS CLI, then
 launch the TV setup wizard. Windows requires winget (Microsoft App Installer).
-On Linux x64/ARM64, an older distro Node gets a checksum-verified Node 24
+On macOS, Python and Git come from the Xcode Command Line Tools: if they are
+missing, the script opens their installer; rerun it once that finishes.
+On Linux and macOS (x64/ARM64), a missing or older Node gets a checksum-verified Node 24
 installation under `~/.local/share/lg-debloat/node`; follow the printed PATH
 command for later custom Home builds. Run `sh requirements.sh` as your normal
 user; it requests sudo only for system packages.

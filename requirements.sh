@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Linux workstation dependencies, then launch the shared TV wizard.
+# Install Linux or macOS workstation dependencies, then launch the shared TV wizard.
 set -eu
 for argument; do
 	case "$argument" in
@@ -17,7 +17,14 @@ else
 	printf '%s\n' 'Install sudo or run this installer as root.' >&2
 	exit 1
 fi
-if command -v apt-get >/dev/null 2>&1; then
+if [ "$(uname -s)" = Darwin ]; then
+	# Command Line Tools provide Python 3.9+ and Git; ssh, curl and tar ship with macOS.
+	if ! xcode-select -p >/dev/null 2>&1; then
+		xcode-select --install || true
+		printf '%s\n' 'Finish installing the Xcode Command Line Tools, then rerun.' >&2
+		exit 1
+	fi
+elif command -v apt-get >/dev/null 2>&1; then
 	run_admin apt-get update
 	run_admin apt-get install -y python3 git openssh-client curl xz-utils
 	run_admin apt-get install -y nodejs npm
@@ -55,20 +62,28 @@ if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0
 		exit 1
 		;;
 	esac
+	case "$(uname -s)" in
+	Darwin) node_os=darwin ;;
+	*) node_os=linux ;;
+	esac
 	node_stage=$(mktemp -d)
 	trap 'rm -rf "$node_stage"' EXIT HUP INT TERM
 	node_base=https://nodejs.org/dist/latest-v24.x
 	curl -fsSL "$node_base/SHASUMS256.txt" -o "$node_stage/SHASUMS256.txt"
-	node_archive=$(awk -v suffix="-linux-$node_arch.tar.xz" 'index($2, suffix) && substr($2, length($2)-length(suffix)+1) == suffix {print $2}' "$node_stage/SHASUMS256.txt")
+	node_archive=$(awk -v suffix="-$node_os-$node_arch.tar.xz" 'index($2, suffix) && substr($2, length($2)-length(suffix)+1) == suffix {print $2}' "$node_stage/SHASUMS256.txt")
 	case "$node_archive" in
-	node-v24.*-linux-*.tar.xz) ;;
+	node-v24.*-"$node_os"-*.tar.xz) ;;
 	*)
 		printf '%s\n' 'Could not identify the official Node.js archive.' >&2
 		exit 1
 		;;
 	esac
 	curl -fsSL "$node_base/$node_archive" -o "$node_stage/$node_archive"
-	(cd "$node_stage" && sha256sum --check --ignore-missing SHASUMS256.txt)
+	if command -v sha256sum >/dev/null 2>&1; then
+		(cd "$node_stage" && sha256sum --check --ignore-missing SHASUMS256.txt)
+	else
+		(cd "$node_stage" && shasum -a 256 --check --ignore-missing SHASUMS256.txt)
+	fi
 	node_prefix="$HOME/.local/share/lg-debloat/node"
 	mkdir -p "$node_prefix"
 	tar -xJf "$node_stage/$node_archive" --strip-components=1 -C "$node_prefix"
@@ -89,7 +104,12 @@ if ! command -v ares-setup-device >/dev/null 2>&1 || ! command -v ares-novacom >
 	if [ -n "${node_prefix:-}" ]; then
 		npm install -g --prefix "$node_prefix" @webos-tools/cli
 	else
-		run_admin npm install -g @webos-tools/cli
+		# Homebrew, mise and nvm prefixes are user-owned; sudo there leaves root-owned files.
+		if [ -w "$(npm prefix -g)" ]; then
+			npm install -g @webos-tools/cli
+		else
+			run_admin npm install -g @webos-tools/cli
+		fi
 	fi
 fi
 exec python3 "$(dirname "$0")/requirements.py" "$@"
