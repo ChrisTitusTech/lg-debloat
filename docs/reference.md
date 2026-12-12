@@ -102,6 +102,14 @@ does not remove these apps.
   verifies readback. Restore reverses the operations in order and refuses to
   overwrite unrelated changes. Preference JSON is restored semantically,
   not byte-for-byte.
+- Some TVs regenerate the regional block list and reset runtime-only preload
+  policies while booting. `reapply` writes journaled values back only while the
+  TV holds the recorded original and refuses anything else. `hook` stores a
+  Homebrew `init.d` script generated from the journal. After boot it waits for
+  the preload manager and for each preference directory to be unchanged for
+  20 seconds, then restores only values still at their recorded original. The
+  hook is journaled like any other change and is the first entry `restore`
+  removes. Its log is `/tmp/lg-debloat-hook.log` on the TV.
 - Do not run concurrent apply/restore commands or edit the journal's
   host-key binding. If a response times out, keep the journal and let the
   installer finish before checking status or restoring.
@@ -391,6 +399,23 @@ custom Home with cleanup active. No live rollback, fresh installation of
 the exported custom Home, or reboot was performed in this run. Modern
 schemas, held-Home behavior and full restore remain automated-test evidence,
 not hardware acceptance. Launch success is not playback verification.
+
+### Reboot persistence on webOS 5
+
+A 2020 TV on webOS 5.6.2-21 (firmware 04.64.00) planned eight operations with
+the default profile. A reboot restored the regional block list to its original
+single entry and re-enabled the browser preload, while the six settings and the
+persisted preload configuration stayed changed; `status` reported two `DRIFT`
+lines. `reapply` restored both from the existing journal. `hook` then restored
+both on its own within a minute of each of two further reboots, after which
+`status` matched every entry including the hook. Playback was not tested.
+
+A live `restore --dry-run` listed the hook first and the eight values in
+reverse order. `restore` then removed the hook and put every value back: the
+TV held its original single-entry block list and `general/adCookie` read `on`,
+and `status` matched all nine recorded originals. A fresh plan offered the same
+eight operations, and `apply` with `hook` under a new journal returned the TV
+to the cleaned state.
 
 ### HDMI power-sync experiment
 

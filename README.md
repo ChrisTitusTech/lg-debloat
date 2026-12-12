@@ -133,6 +133,20 @@ python3 lg-debloat.py status --host tv
 
 Test Plex, YouTube, Settings, the inputs you use and both Home-button actions (if custom Home was installed). Reboot when ready, then run status again. Some preload policies are runtime-only and may reset on reboot.
 
+If `status` then reports `DRIFT` for values the TV put back, restore them from the journal without planning again:
+
+```sh
+python3 lg-debloat.py reapply --host tv
+```
+
+On some TVs the app block list and the preload policies reset on every reboot. To have them restored automatically after each boot, install the start-up hook that the script generates from the journal:
+
+```sh
+python3 lg-debloat.py hook --host tv
+```
+
+The hook needs Homebrew. It is recorded in the journal, listed by `status`, and removed by `restore` before the values it protects. On the TV, `/tmp/lg-debloat-hook.log` shows what it did after the last boot.
+
 To preview and restore the original state:
 
 ```sh
@@ -154,6 +168,8 @@ The journal is retained after restore. Use a new `--state` path for a later appl
 | `--region REGION_NAME` | Choose a verified existing regional block-list file when discovery finds several. |
 | `--disable-auto-power-sync` | Disable HDMI-linked power control (all HDMI devices), without changing SIMPLINK. |
 | `--block-updates` | Optional Homebrew update-host blocking on reboot; if requested, verified last. Also prevents normal firmware security fixes. |
+| `reapply` | Put back journaled values the TV reset after a reboot; the recorded originals are kept. |
+| `hook`, `hook --remove` | Install or remove a Homebrew start-up hook that restores reset values after each boot. |
 
 ```sh
 python3 lg-debloat.py --help
@@ -171,6 +187,9 @@ The checks use local fixtures, and also build a Home IPK if `ares-package` is av
 
 Validated on a 2019-era webOS 4.x TV. Some changes reset after reboot;
 full live restore and fresh custom Home installation remain unverified.
+On a 2020 webOS 5.6.2 TV (firmware 04.64.00), `reapply`, `hook` and a live
+restore of the default profile without custom Home were exercised; the block
+list and the browser preload policy reset on reboot.
 No measured speedup or universal compatibility is claimed.
 
 See the single [reference guide](docs/reference.md) for manual firmware-specific overlays, AirPlay/optional apps, updates, backups, build steps, recovery and observed results.
