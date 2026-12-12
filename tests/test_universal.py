@@ -1,7 +1,9 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -38,6 +40,7 @@ class Remote:
         self.fail_setting = False
         self.hook = None
         self.hook_dir = True
+        self.hook_stuck = False
 
     def list_blocks(self):
         return [p for p in self.files if p != m.PRELOAD_FILE]
@@ -56,7 +59,13 @@ class Remote:
     def read_hook(self):
         return self.hook
 
+    def remove_hook(self):
+        if self.hook_stuck:
+            raise m.Failure("Cannot stop a running start-up hook; no values restored")
+
     def write_hook(self, value):
+        if value is None:
+            self.remove_hook()
         self.writes.append(("hook", value))
         self.hook = value
 
@@ -563,13 +572,18 @@ class Universal(unittest.TestCase):
             self.assertIsNone(r.hook)
             self.assertTrue(m.install_hook(d, state, path))
             hook = r.hook
-            self.assertIn(changes[0]["path"], hook)
-            self.assertIn(m.PRELOAD_FILE, hook)
-            self.assertIn('"id":"com.webos.app.browser","isEnabled":false', hook)
+            self.assertIn("restore_file " + changes[0]["path"] + " ", hook)
+            self.assertIn("restore_file " + m.PRELOAD_FILE + " ", hook)
+            self.assertIn("preload com.webos.app.browser true false", hook)
             # Settings persist on their own; the hook carries no API key material.
             self.assertNotIn("homePromotion", hook)
             self.assertFalse(m.install_hook(d, state, path))
             self.assertEqual(len(state["changes"]), len(changes) + 1)
+            # An install interrupted after the write is settled, not refused.
+            state["changes"][-1]["status"] = "pending"
+            with self.quiet():
+                self.assertFalse(m.install_hook(d, state, path))
+            self.assertEqual(state["changes"][-1]["status"], "applied")
             order, original = [], d.write
 
             def record(c, v):
@@ -612,6 +626,181 @@ class Universal(unittest.TestCase):
                 m.remove_hook(d, state, path)
             m.install_hook(d, state, path)
             self.assertIsNotNone(r.hook)
+
+    def test_restore_leaves_protected_values_alone_while_the_hook_cannot_stop(self):
+        r = HomeRemote()
+        d = m.Device(r)
+        changes, _ = m.plan(d)
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "journal.json"
+            state = m.apply(d, changes, path, "fixture")
+            with self.quiet():
+                m.install_hook(d, state, path)
+            files, policies = copy.deepcopy((r.files, r.policies))
+            r.hook_stuck = True
+            with self.quiet(), self.assertRaises(m.Failure) as refused:
+                m.restore(d, state, path)
+            self.assertIn("Cannot stop a running start-up hook", str(refused.exception))
+            self.assertIn("left unchanged", str(refused.exception))
+            # Nothing the hook still protects was put back; settings were.
+            self.assertEqual((r.files, r.policies), (files, policies))
+            self.assertEqual(r.settings["general", "homePromotion"], "on")
+            recorded = json.loads(path.read_text())["changes"]
+            self.assertEqual(
+                [c["status"] for c in recorded],
+                ["applied"] * (len(recorded) - 2) + ["restored", "applied"],
+            )
+            r.hook_stuck = False
+            with self.quiet():
+                m.restore(d, state, path)
+            self.assertIsNone(r.hook)
+            self.assertTrue(
+                all(c["status"] == "restored" for c in json.loads(path.read_text())["changes"])
+            )
+
+    def test_reapply_never_routes_home_to_a_missing_app(self):
+        r = HomeRemote()
+        d = m.Device(r)
+        version = json.loads((m.checkout_path() / "app/appinfo.json").read_text())["version"]
+        d.home_package = version.encode()
+        changes, _ = m.plan(d, custom_home=True)
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "journal.json"
+            state = m.apply(d, changes, path, "fixture")
+            routing = next(c for c in state["changes"] if c["kind"] == "home-routing")
+            # A reboot dropped the routing and the filter; the app is gone too.
+            r.filter_source, r.chain, r.home_version = None, copy.deepcopy(routing["before"]), None
+            with self.quiet(), self.assertRaises(m.Failure) as refused:
+                m.reapply(d, state, path)
+            self.assertEqual(str(refused.exception).count("Custom Home needs apply"), 3)
+            self.assertIsNone(r.filter_source)
+            self.assertEqual(r.chain, routing["before"])
+            # With the recorded app installed, the filter and routing return.
+            r.home_version = version
+            with self.quiet():
+                self.assertEqual(m.reapply(d, state, path), 2)
+            self.assertIsNotNone(r.filter_source)
+            self.assertEqual(r.chain, routing["after"])
+
+    STUB = r"""
+hook="$T/hook"
+logfile="$T/log"
+settle=2
+limit=20
+pause=0
+touch "$hook"
+luna() { "$LUNA_SEND" -n 1 "$1" "$2" 2>/dev/null; }
+"""
+    LUNA_SEND = r"""#!/bin/sh
+echo "$3 $4" >>"$T/calls"
+	case "$3" in
+	*getPreloadPolicy) cat "$T/policies" ;;
+	*setPreloadPolicy)
+		if [ "$(cat "$T/set_ok")" = true ]; then
+			sed 's/"isEnabled":true/"isEnabled":false/' "$T/policies" >"$T/policies.new" && mv "$T/policies.new" "$T/policies"
+			echo '{"returnValue":true}'
+		else
+			echo '{"returnValue":false}'
+		fi
+		;;
+esac
+"""
+
+    def run_hook_functions(self, script, steps, **values):
+        """Run the generated hook's functions here, with luna-send replaced by a stub."""
+        t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t)
+        luna = t / "luna-send"
+        luna.write_text(self.LUNA_SEND)
+        luna.chmod(0o755)
+        run = subprocess.run(
+            ["sh", "-c", script.split(m.HOOK_BODY)[0] + self.STUB + steps],
+            env=dict(os.environ, T=str(t), LUNA_SEND=str(luna), **values),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        return run, t
+
+    def logged(self, directory):
+        return "".join(
+            line.split(" ", 1)[-1] + "\n" for line in (directory / "log").read_text().splitlines()
+        )
+
+    def test_hook_compare_keeps_json_strings_and_ignores_formatting(self):
+        script = m.boot_hook(m.plan(m.Device(Remote()))[0])
+        text = '{ "a": "x y", "b": [1, 2], "c": "Say \\"hi\\" now", "d": "ü" }'
+        run, _ = self.run_hook_functions(
+            script, 'printf %s "$TEXT" | canon\n', TEXT=text
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, '{"a":"x y","b":[1,2],"c":"Say \\"hi\\" now","d":"ü"}\n')
+        self.assertEqual(json.loads(run.stdout), json.loads(text))
+
+    def test_hook_restores_only_an_untouched_original_file(self):
+        script = m.boot_hook(m.plan(m.Device(Remote()))[0])
+        before = '{"blocked_applist":["a"],"note":"x y","untouched":7}'
+        after = '{"blocked_applist":["a","b"],"note":"x y","untouched":7}'
+        layout = '{\n  "blocked_applist": ["a"],\n  "note": "x y",\n  "untouched": 7\n}\n'
+        call = f'restore_file "$T/IND.json" {shlex.quote(before)} {shlex.quote(after)}\n'
+        write = 'printf %s "$CONTENT" >"$T/IND.json"; chmod 600 "$T/IND.json"\n'
+
+        # The same values in another layout are the recorded original.
+        run, t = self.run_hook_functions(script, write + call, CONTENT=layout)
+        self.assertEqual((t / "IND.json").read_text(), after + "\n")
+        self.assertEqual((t / "IND.json").stat().st_mode & 0o777, 0o600)
+        self.assertIn("IND.json: restored", self.logged(t))
+        run, t = self.run_hook_functions(script, write + call, CONTENT=after)
+        self.assertIn("IND.json: already restored", self.logged(t))
+
+        # An edit inside a string is not the original: leave it alone.
+        edited = '{"blocked_applist":["a"],"note":"x  y","untouched":7}'
+        run, t = self.run_hook_functions(script, write + call, CONTENT=edited)
+        self.assertEqual((t / "IND.json").read_text(), edited)
+        self.assertIn("IND.json: unexpected content, left untouched", self.logged(t))
+
+        # Never quiet within the limit: no write.
+        run, t = self.run_hook_functions(
+            script, write + "limit=1\nsettle=3\n(" + call + ")\n", CONTENT=layout
+        )
+        self.assertEqual((t / "IND.json").read_text(), layout)
+        self.assertIn("IND.json: still changing, nothing done", self.logged(t))
+
+        # Removed while waiting: the copy stops before writing anything.
+        for run, t in [
+            self.run_hook_functions(
+                script, write + 'rm -f "$hook"\nsettle=50\n(' + call + ")\n", CONTENT=layout
+            )
+        ]:
+            self.assertEqual((t / "IND.json").read_text(), layout)
+            self.assertIn("stopped: hook removed", self.logged(t))
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_hook_sets_preload_only_from_the_original_and_confirms_it(self):
+        script = m.boot_hook(m.plan(m.Device(Remote()))[0])
+        listed = '{"returnValue":true,"applications":[{"id":"com.webos.app.browser","isEnabled":true},{"id":"other","isEnabled":false}]}'
+        off = listed.replace('"com.webos.app.browser","isEnabled":true', '"com.webos.app.browser","isEnabled":false')
+        absent = '{"returnValue":true,"applications":[{"id":"other","isEnabled":false}]}'
+        setup = 'printf %s "$LISTED" >"$T/policies"; printf %s "$SET_OK" >"$T/set_ok"\n'
+        call = "\npolicies=$(cat \"$T/policies\"); preload 'com.webos.app.browser' true false\n"
+
+        def setters(t):
+            f = t / "calls"
+            return f.read_text().count("setPreloadPolicy") if f.exists() else 0
+
+        run, t = self.run_hook_functions(script, setup + call, LISTED=listed, SET_OK="false")
+        self.assertIn("com.webos.app.browser: not confirmed", self.logged(t))
+        self.assertEqual((t / "policies").read_text(), listed)
+        self.assertEqual(setters(t), 1)
+        run, t = self.run_hook_functions(script, setup + call, LISTED=listed, SET_OK="true")
+        self.assertIn("com.webos.app.browser: restored", self.logged(t))
+        self.assertEqual((t / "policies").read_text(), off)
+        run, t = self.run_hook_functions(script, setup + call, LISTED=off, SET_OK="true")
+        self.assertIn("com.webos.app.browser: already restored", self.logged(t))
+        self.assertEqual(setters(t), 0)
+        run, t = self.run_hook_functions(script, setup + call, LISTED=absent, SET_OK="true")
+        self.assertIn("com.webos.app.browser: unexpected policy, left untouched", self.logged(t))
+        self.assertEqual(setters(t), 0)
 
     def test_generated_hook_is_valid_posix_shell(self):
         r = Remote()

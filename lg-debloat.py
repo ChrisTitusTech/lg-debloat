@@ -28,6 +28,7 @@ HOOK_DIR = "/var/lib/webosbrew/init.d"
 # run-parts skips dotted names, so an interrupted write is never executed.
 HOOK_PATH = HOOK_DIR + "/50-lg-debloat-reapply"
 HOOK_LOG = "/tmp/lg-debloat-hook.log"
+HOOK_PID = "/tmp/lg-debloat-hook.pid"
 HOOK_LABEL = "Restore reset values after each boot (Homebrew start-up hook)"
 
 PROTECTED = {
@@ -436,9 +437,28 @@ class SSH:
         )
         return result.removeprefix("file\n") if result else None
 
+    def remove_hook(self):
+        # Removing the script stops future boots. A copy this boot started
+        # publishes its PID, so stop it and wait until it is gone.
+        try:
+            self.run(
+                f'set -eu; p={HOOK_PATH}; test ! -L "$p"; rm -f "$p"; '
+                f'w=""; if [ -f {HOOK_PID} ]; then w=$(cat {HOOK_PID}); fi; '
+                'case "$w" in ""|*[!0-9]*) w="" ;; esac; '
+                'if [ -n "$w" ] && ! grep -qF "$p" "/proc/$w/cmdline" 2>/dev/null; then w=""; fi; '
+                'if [ -n "$w" ]; then kill "$w" 2>/dev/null || true; '
+                'i=0; while [ "$i" -lt 12 ] && kill -0 "$w" 2>/dev/null; do i=$((i + 1)); sleep 1; done; '
+                'if kill -0 "$w" 2>/dev/null; then exit 1; fi; fi; '
+                f"rm -f {HOOK_PID}"
+            )
+        except Failure as exc:
+            raise Failure(
+                "Cannot stop a running start-up hook; no values restored"
+            ) from exc
+
     def write_hook(self, value):
         if value is None:
-            self.run(f"rm -f {HOOK_PATH}")
+            self.remove_hook()
             return
         self.run(
             f'set -eu; d={HOOK_DIR}; test -d "$d"; test ! -L "$d"; p={HOOK_PATH}; '
@@ -887,6 +907,14 @@ def apply(device, changes, path, binding):
 def reapply(device, state, path, dry_run=False):
     """Write journaled values back while the TV holds their recorded original."""
     count, errors = 0, []
+    app = next(
+        (
+            c
+            for c in state["changes"]
+            if c["kind"] == "home-app" and c.get("status") in ("pending", "applied")
+        ),
+        None,
+    )
     for change in state["changes"]:
         if change.get("status") not in ("pending", "applied"):
             continue
@@ -900,6 +928,17 @@ def reapply(device, state, path, dry_run=False):
             if current != change["before"]:
                 raise Failure(
                     "Concurrent change; refusing to overwrite: " + change["label"]
+                )
+            # Only apply can build the app; never route Home presses to it
+            # unless the recorded version is installed.
+            if change["kind"] == "home-app" or (
+                change["kind"] in ("home-filter", "home-routing")
+                and app is not None
+                and device.read(app) != app["after"]
+            ):
+                raise Failure(
+                    "Custom Home needs apply --custom-home from a full checkout: "
+                    + change["label"]
                 )
             if dry_run:
                 print("Would re-apply:", change["label"])
@@ -923,23 +962,127 @@ def reapply(device, state, path, dry_run=False):
     return count
 
 
+HOOK_FUNCTIONS = r'''log() { echo "$(date '+%H:%M:%S') $*" >>"$logfile"; }
+live() {
+	[ -f "$hook" ] || {
+		rm -f "$pidfile"
+		log 'stopped: hook removed'
+		exit 0
+	}
+}
+luna() { (sleep 2) | luna-send -n 1 "$1" "$2" 2>/dev/null; }
+# JSON with whitespace between tokens removed; text inside strings is kept.
+canon() {
+	awk '
+		{
+			for (i = 1; i <= length($0); i++) {
+				c = substr($0, i, 1)
+				if (s) {
+					out = out c
+					if (e) e = 0
+					else if (c == "\\") e = 1
+					else if (c == "\"") s = 0
+				} else if (c == "\"") {
+					s = 1
+					out = out c
+				} else if (c != " " && c != "\t") out = out c
+			}
+		}
+		END { printf "%s\n", out }
+	' "$@"
+}
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+owner() { stat -c %u:%g "$1" 2>/dev/null || stat -f %u:%g "$1" 2>/dev/null; }
+fingerprint() { md5sum <"$1" 2>/dev/null || md5 -q "$1" 2>/dev/null; }
+# Print an application's policy: true, false, or nothing when it is not listed.
+policy() {
+	printf '%s\n' "$1" | canon | tr '}' '\n' | grep -F "\"id\":\"$2\"" | grep -o '"isEnabled":[a-z]*' | head -n 1 | cut -d: -f2
+}
+preload() {
+	now=$(policy "$policies" "$1")
+	if [ "$now" = "$3" ]; then
+		log "$1: already restored"
+	elif [ "$now" != "$2" ]; then
+		log "$1: unexpected policy, left untouched"
+	elif luna 'luna://com.webos.service.preloadmanager/setPreloadPolicy' "{\"application\":{\"id\":\"$1\",\"isEnabled\":$3}}" | grep -q '"returnValue":true' &&
+		[ "$(policy "$(luna 'luna://com.webos.service.preloadmanager/getPreloadPolicy' '{}')" "$1")" = "$3" ]; then
+		log "$1: restored"
+	else
+		log "$1: not confirmed"
+	fi
+}
+restore_file() {
+	i=0
+	last=''
+	same=0
+	while [ "$i" -lt "$limit" ]; do
+		a=$(mtime "$1")
+		b=$(fingerprint "$1")
+		if [ -n "$a" ] && [ -n "$b" ] && [ "$a $b" = "$last" ]; then same=$((same + 1)); else
+			same=0
+			last="$a $b"
+		fi
+		[ "$same" -ge "$settle" ] && break
+		live
+		i=$((i + 1))
+		sleep "$pause"
+	done
+	live
+	if [ "$same" -lt "$settle" ]; then
+		log "$(basename "$1"): still changing, nothing done"
+	elif ! [ -f "$1" ]; then
+		log "$(basename "$1"): missing, nothing done"
+	else
+		now=$(canon "$1")
+		if [ "$now" = "$3" ]; then
+			log "$(basename "$1"): already restored"
+		elif [ "$now" != "$2" ]; then
+			log "$(basename "$1"): unexpected content, left untouched"
+		else
+			t="$1.lg-debloat"
+			m=$(mode "$1")
+			o=$(owner "$1")
+			if printf '%s\n' "$3" >"$t" && chmod "$m" "$t" && chown "$o" "$t" && mv -f "$t" "$1"; then
+				log "$(basename "$1"): restored"
+			else
+				rm -f "$t"
+				log "$(basename "$1"): write failed"
+			fi
+		fi
+	fi
+}
+'''
+
+# Tests source everything above this line; everything below it runs at boot.
+HOOK_BODY = "# Everything below runs detached at boot."
+
+
 def boot_hook(changes):
     """Homebrew start-up script for the values a TV regenerates while booting."""
 
-    def compact(value):
-        return json.dumps(value, separators=(",", ":"))
+    def canonical(value):
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
     lines = [
         "#!/bin/sh",
         "# Generated by lg-debloat. `lg-debloat.py hook` installs, verifies and removes it.",
         "# Some TVs regenerate these values while booting; restore them afterwards.",
+        "# Removing this file stops a running copy before its next write.",
         "",
-        'luna() { (sleep 2) | luna-send -n 1 "$1" "$2" 2>/dev/null; }',
-        "compact() { tr -d ' \\n\\t' <\"$1\" 2>/dev/null; }",
-        'log() { echo "$(date \'+%H:%M:%S\') $*" >>' + HOOK_LOG + "; }",
+        "hook=" + HOOK_PATH,
+        "pidfile=" + HOOK_PID,
+        "logfile=" + HOOK_LOG,
+        "settle=20",
+        "limit=100",
+        "pause=1",
         "",
-        "# Detached, so the rest of the Homebrew start-up script is never delayed.",
+        *HOOK_FUNCTIONS.splitlines(),
+        "",
+        HOOK_BODY,
         "(",
+        "\tpid=$(sh -c 'echo $PPID')",
+        '\techo "$pid" >"$pidfile"',
         "\tlog start",
     ]
     preloads = [c for c in changes if c["kind"] == "preload"]
@@ -949,72 +1092,45 @@ def boot_hook(changes):
             "\t# Wait for the preload manager, then restore the runtime-only policies.",
             "\ti=0",
             '\twhile [ "$i" -lt 80 ]; do',
-            "\t\tluna 'luna://com.webos.service.preloadmanager/getPreloadPolicy' "
-            "'{}' | grep -q '\"returnValue\"[[:space:]]*:[[:space:]]*true' && break",
+            "\t\tpolicies=$(luna 'luna://com.webos.service.preloadmanager/getPreloadPolicy' '{}')",
+            "\t\tprintf '%s\\n' \"$policies\" | grep -q '\"returnValue\"[[:space:]]*:[[:space:]]*true' && break",
+            "\t\tlive",
             "\t\ti=$((i + 1))",
             "\t\tsleep 3",
             "\tdone",
             '\tif [ "$i" -lt 80 ]; then',
         ]
         for change in preloads:
-            payload = {"application": {"id": change["id"], "isEnabled": change["after"]}}
             lines.append(
-                "\t\tluna 'luna://com.webos.service.preloadmanager/setPreloadPolicy' "
-                + shlex.quote(compact(payload))
-                + " >/dev/null"
+                "\t\tpreload "
+                + " ".join(
+                    shlex.quote(v)
+                    for v in (
+                        change["id"],
+                        json.dumps(change["before"]),
+                        json.dumps(change["after"]),
+                    )
+                )
             )
-        lines += [
-            "\t\tlog 'preload: restored'",
-            "\telse",
-            "\t\tlog 'preload: service never answered'",
-            "\tfi",
-        ]
+        lines += ["\telse", "\t\tlog 'preload: service never answered'", "\tfi"]
     for change in files:
-        name = PurePosixPath(change["path"]).name
-        after, before = shlex.quote(compact(change["after"])), shlex.quote(
-            compact(change["before"])
+        lines.append(
+            "\trestore_file "
+            + " ".join(
+                shlex.quote(v)
+                for v in (
+                    change["path"],
+                    canonical(change["before"]),
+                    canonical(change["after"]),
+                )
+            )
         )
-        lines += [
-            "\t# Wait until the directory has been quiet for 20 s, then restore only",
-            "\t# an untouched original value; anything else is left for the owner.",
-            "\tf=" + shlex.quote(change["path"]),
-            "\ti=0",
-            "\tlast=''",
-            "\tsame=0",
-            '\twhile [ "$i" -lt 100 ]; do',
-            '\t\tcur=$(ls -ld "$(dirname "$f")" 2>/dev/null)',
-            '\t\tif [ -n "$cur" ] && [ "$cur" = "$last" ]; then',
-            "\t\t\tsame=$((same + 1))",
-            "\t\telse",
-            "\t\t\tsame=0",
-            "\t\t\tlast=$cur",
-            "\t\tfi",
-            '\t\t[ "$same" -ge 20 ] && break',
-            "\t\ti=$((i + 1))",
-            "\t\tsleep 1",
-            "\tdone",
-            '\tif [ -f "$f" ]; then',
-            '\t\tif [ "$(compact "$f")" = ' + after + " ]; then",
-            "\t\t\tlog " + shlex.quote(name + ": already restored"),
-            '\t\telif [ "$(compact "$f")" = ' + before + " ]; then",
-            '\t\t\tt="$f.lg-debloat"',
-            '\t\t\tmode=$(stat -c %a "$f") owner=$(stat -c %u:%g "$f")',
-            "\t\t\tif printf '%s\\n' "
-            + after
-            + ' >"$t" && chmod "$mode" "$t" && chown "$owner" "$t" && mv -f "$t" "$f"; then',
-            "\t\t\t\tlog " + shlex.quote(name + ": restored"),
-            "\t\t\telse",
-            '\t\t\t\trm -f "$t"',
-            "\t\t\t\tlog " + shlex.quote(name + ": write failed"),
-            "\t\t\tfi",
-            "\t\telse",
-            "\t\t\tlog " + shlex.quote(name + ": unexpected content, left untouched"),
-            "\t\tfi",
-            "\telse",
-            "\t\tlog " + shlex.quote(name + ": missing, nothing done"),
-            "\tfi",
-        ]
-    lines += ["\tlog finished", ") >/dev/null 2>&1 &", "exit 0"]
+    lines += [
+        '\trm -f "$pidfile"',
+        "\tlog finished",
+        ") >/dev/null 2>&1 &",
+        "exit 0",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -1034,26 +1150,28 @@ def install_hook(device, state, path, dry_run=False):
     script = boot_hook(sources)
     change = hook_change(state["changes"])
     current = device.read(change if change is not None else dict(kind=HOOK_KIND))
-    foreign = Failure(
-        "A different start-up hook is already installed at "
-        + HOOK_PATH
-        + "; inspect or remove it first"
-    )
-    if change is None:
-        if current is not None:
-            raise foreign
-        if not dry_run:
-            device.remote.hook_supported()
-            change = dict(kind=HOOK_KIND, label=HOOK_LABEL)
-            state["changes"].append(change)
-    elif change.get("status") in ("pending", "applied"):
-        if current != change["after"]:
+    recorded = change is not None and change.get("status") in ("pending", "applied")
+    if recorded:
+        # A pending entry without a file is an install that was interrupted.
+        if current not in (None, change["after"]):
             raise Failure(
                 "Concurrent change; refusing to overwrite: " + change["label"]
             )
     elif current is not None:
-        raise foreign
+        raise Failure(
+            "A different start-up hook is already installed at "
+            + HOOK_PATH
+            + "; inspect or remove it first"
+        )
+    if change is None:
+        if not dry_run:
+            device.remote.hook_supported()
+            change = dict(kind=HOOK_KIND, label=HOOK_LABEL)
+            state["changes"].append(change)
     if current == script:
+        if not dry_run and change.get("status") != "applied":
+            change["status"] = "applied"
+            save(path, state)
         return False
     if dry_run:
         print("Would install:", HOOK_LABEL)
@@ -1100,13 +1218,27 @@ def restore_change(device, change, dry_run=False):
 
 def restore(device, state, path, dry_run=False):
     errors = []
-    for change in reversed(state["changes"]):
+    # The hook goes first, so nothing it protects is put back while it can
+    # still write. If it cannot be removed, those values are left alone.
+    writer = hook_change(state["changes"])
+    order = [c for c in reversed(state["changes"]) if c is not writer]
+    blocked = False
+    for change in ([writer] if writer else []) + order:
         if change.get("status") not in ("pending", "applied"):
             continue
+        if blocked and change["kind"] in ("file", "preload"):
+            errors.append("Start-up hook still installed; left unchanged: " + change["label"])
+            continue
         try:
+            if change is writer:
+                current = device.read(change)
+                if not dry_run and current == change["before"]:
+                    # A copy this boot started may outlive a manually removed file.
+                    device.remote.remove_hook()
             pending = restore_change(device, change, dry_run)
         except Failure as exc:
             errors.append(str(exc))
+            blocked |= change is writer
             continue
         if dry_run:
             if pending:

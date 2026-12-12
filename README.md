@@ -145,7 +145,7 @@ On some TVs the app block list and the preload policies reset on every reboot. T
 python3 lg-debloat.py hook --host tv
 ```
 
-The hook needs Homebrew. It is recorded in the journal, listed by `status`, and removed by `restore` before the values it protects. On the TV, `/tmp/lg-debloat-hook.log` shows what it did after the last boot.
+The hook needs Homebrew. It is recorded in the journal, listed by `status`, and removed by `restore` before the values it protects. Removing it also stops a copy that is still running from the last boot; if that fails, `restore` leaves the values the hook protects unchanged and reports it. On the TV, `/tmp/lg-debloat-hook.log` shows what it did after the last boot.
 
 To preview and restore the original state:
 
