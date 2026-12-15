@@ -47,8 +47,7 @@ Refresh-Path
         Install-WingetPackage 'OpenJS.NodeJS.LTS'
         Refresh-Path
     }
-    if (-not (Get-Command ares-package -ErrorAction SilentlyContinue) -or
-        -not (Get-Command ares-setup-device -ErrorAction SilentlyContinue) -or
+    if (-not (Get-Command ares-setup-device -ErrorAction SilentlyContinue) -or
         -not (Get-Command ares-novacom -ErrorAction SilentlyContinue)) {
         & npm.cmd install -g '@webos-tools/cli'
         if ($LASTEXITCODE -ne 0) { throw 'webOS CLI installation failed.' }

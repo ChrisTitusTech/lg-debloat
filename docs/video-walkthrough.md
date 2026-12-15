@@ -1,8 +1,6 @@
 # LG webOS Debloat: video walkthrough
 
-Recording outline and screenshot gallery for the [v0.2 workflow](../README.md).
-All 12 repository screenshots are included here, including those removed from
-README to keep the quick start concise.
+Recording outline and screenshot gallery for the [debloat workflow](../README.md).
 
 TV screenshots are actual 1920 x 1080 captures of the reference webOS 4.x TV.
 Terminal screenshots replay real output from that TV, replacing its address
@@ -11,11 +9,9 @@ wizard; record that wizard separately when demonstrating initial setup.
 
 ## 1. Open with the finished TV interface
 
-Show the custom Home screen with YouTube, Plex and TV inputs.
-Explain that this launcher is optional and the original LG Home remains available.
-This is an existing reference installation, not evidence of a fresh install.
-
-![Custom Home on the reference LG TV](screenshots/custom-home.png)
+Show [Luma](https://github.com/ecklf/lg-luma) as the replacement Home screen
+(installed from Homebrew Channel and activated via [Home Chooser](https://github.com/webosbrew/home-chooser)).
+Explain that LG Home remains available and can be selected again in Home Chooser.
 
 ## 2. Developer account and computer setup
 
@@ -87,16 +83,8 @@ Viewers should expect their own operation count to differ.
 
 ![Minimal plan with four remaining operations](screenshots/cli-plan.png)
 
-For an optional custom Home install, use the complete repository and the same
-`--custom-home` option for both plan and apply:
-
-```sh
-python3 tools/download-backgrounds.py
-python3 lg-debloat.py plan --host tv --profile minimal --custom-home
-```
-
-The background download is optional; Home has a dark fallback. Fresh custom
-Home installation remains unverified on live hardware.
+For the replacement Home screen, install **Luma** and **Home Chooser** from
+Homebrew Channel, open Home Chooser once for root setup, then select **Luma**.
 
 ## 6. Apply the reviewed plan
 
