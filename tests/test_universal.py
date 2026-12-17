@@ -196,6 +196,68 @@ class Universal(unittest.TestCase):
         m.plan(m.Device(r), region="TEST")
         self.assertFalse(r.writes)
 
+    def test_both_block_dirs_same_region_plans_applies_and_restores(self):
+        (legacy_dir, legacy_key), (modern_dir, modern_key) = list(m.BLOCK_DIRS.items())
+        r = Remote("legacy")
+        modern_path = modern_dir + "/TEST.json"
+        r.files[modern_path] = {modern_key: ["com.example.system"], "keep": 3}
+        before = copy.deepcopy(r.files)
+        device = m.Device(r)
+        for region in (None, "TEST"):
+            changes, _ = m.plan(device, region=region)
+            block_changes = [
+                c for c in changes if c["kind"] == "file" and c["path"] != m.PRELOAD_FILE
+            ]
+            self.assertEqual([c["path"] for c in block_changes], [r.block, modern_path])
+            self.assertIn("com.webos.app.adapp", block_changes[0]["after"][legacy_key])
+            self.assertIn("com.webos.app.adapp", block_changes[1]["after"][modern_key])
+            self.assertEqual(block_changes[0]["after"]["untouched"], 7)
+            self.assertEqual(block_changes[1]["after"]["keep"], 3)
+        self.assertFalse(r.writes)
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Path(temp) / "journal.json"
+            state = m.apply(device, changes, journal, "fixture")
+            self.assertIn("com.webos.app.adapp", r.files[r.block][legacy_key])
+            self.assertIn("com.webos.app.adapp", r.files[modern_path][modern_key])
+            m.restore(device, state, journal)
+            self.assertEqual(r.files, before)
+
+    def test_distinct_regions_across_block_dirs_require_explicit_region(self):
+        (_, legacy_key), (modern_dir, modern_key) = list(m.BLOCK_DIRS.items())
+        r = Remote("legacy")
+        other_modern = modern_dir + "/OTHER.json"
+        r.files[other_modern] = {modern_key: []}
+        device = m.Device(r)
+        with self.assertRaises(m.Failure):
+            m.plan(device)
+        changes, _ = m.plan(device, region="TEST")
+        block_paths = [
+            c["path"]
+            for c in changes
+            if c["kind"] == "file" and c["path"] != m.PRELOAD_FILE
+        ]
+        self.assertEqual(block_paths, [r.block])
+        r.files[r.block.replace("TEST", "OTHER")] = {legacy_key: []}
+        r.files[modern_dir + "/TEST.json"] = {modern_key: []}
+        with self.assertRaises(m.Failure):
+            m.plan(device)
+        changes, _ = m.plan(device, region="TEST")
+        block_paths = [
+            c["path"]
+            for c in changes
+            if c["kind"] == "file" and c["path"] != m.PRELOAD_FILE
+        ]
+        self.assertEqual(block_paths, [r.block, modern_dir + "/TEST.json"])
+        self.assertFalse(r.writes)
+
+    def test_both_block_dirs_rejects_if_either_schema_is_invalid(self):
+        (_, _), (modern_dir, _) = list(m.BLOCK_DIRS.items())
+        r = Remote("legacy")
+        r.files[modern_dir + "/TEST.json"] = {"unexpected": []}
+        with self.assertRaises(m.Failure):
+            m.plan(m.Device(r))
+        self.assertFalse(r.writes)
+
     def test_schema_rejects_wrong_key(self):
         r = Remote()
         r.files[r.block] = {"unexpected": []}

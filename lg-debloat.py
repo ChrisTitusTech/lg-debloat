@@ -423,39 +423,41 @@ def plan(
         if not ID.fullmatch(region):
             raise Failure("Invalid region name")
         files = [f for f in files if PurePosixPath(f).stem == region]
-    if len(files) == 1:
-        path = files[0]
-        key = BLOCK_DIRS.get(str(PurePosixPath(path).parent))
-        original = device.remote.read_file(path)
-        if (
-            not key
-            or not isinstance(original, dict)
-            or not isinstance(original.get(key), list)
-            or not all(isinstance(x, str) for x in original[key])
-        ):
-            raise Failure("Unrecognized app-block schema; no changes made")
-        updated = copy.deepcopy(original)
-        updated[key] += [a for a in targets if a not in updated[key]]
-        if updated != original:
-            changes.append(
-                dict(
-                    kind="file",
-                    path=path,
-                    before=original,
-                    after=updated,
-                    label="Hide installed app entries ("
-                    + key
-                    + "): "
-                    + ", ".join(a for a in targets if a not in original[key]),
-                )
+    if files:
+        regions = {PurePosixPath(f).stem for f in files}
+        parents = [str(PurePosixPath(f).parent) for f in files]
+        if len(regions) > 1 or len(parents) != len(set(parents)):
+            raise Failure(
+                "Multiple block lists discovered; choose an explicit --region or inspect layouts"
             )
-    elif len(files) > 1:
-        raise Failure(
-            "Multiple block lists discovered; choose an explicit --region or inspect layouts"
-        )
+        for path in files:
+            key = BLOCK_DIRS.get(str(PurePosixPath(path).parent))
+            original = device.remote.read_file(path)
+            if (
+                not key
+                or not isinstance(original, dict)
+                or not isinstance(original.get(key), list)
+                or not all(isinstance(x, str) for x in original[key])
+            ):
+                raise Failure("Unrecognized app-block schema; no changes made")
+            updated = copy.deepcopy(original)
+            updated[key] += [a for a in targets if a not in updated[key]]
+            if updated != original:
+                changes.append(
+                    dict(
+                        kind="file",
+                        path=path,
+                        before=original,
+                        after=updated,
+                        label="Hide installed app entries ("
+                        + key
+                        + "): "
+                        + ", ".join(a for a in targets if a not in original[key]),
+                    )
+                )
     else:
         notes.append(
-            "App hiding skipped: no single existing regional block-list file found."
+            "App hiding skipped: no matching existing regional block-list file found."
         )
     policies = device.preloads()
     if policies is None:
