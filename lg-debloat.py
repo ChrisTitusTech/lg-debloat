@@ -344,7 +344,8 @@ class SSH:
     def read_hook(self):
         result = self.run(
             f'set -eu; p={HOOK_PATH}; test ! -L "$p"; '
-            'if [ -e "$p" ]; then test -f "$p"; printf "file\\n"; cat "$p"; fi'
+            'if [ -e "$p" ]; then test -f "$p"; printf "file\\n"; cat "$p"; fi',
+            b"",
         )
         return result.removeprefix("file\n") if result else None
 
@@ -354,7 +355,7 @@ class SSH:
         try:
             self.run(
                 f'set -eu; p={HOOK_PATH}; test ! -L "$p"; rm -f "$p"; '
-                f'w=""; if [ -f {HOOK_PID} ]; then w=$(cat {HOOK_PID}); fi; '
+                f'w=$(cat {HOOK_PID} 2>/dev/null || true); '
                 'case "$w" in ""|*[!0-9]*) w="" ;; esac; '
                 'if [ -n "$w" ] && ! grep -qF "$p" "/proc/$w/cmdline" 2>/dev/null; then w=""; fi; '
                 'if [ -n "$w" ]; then kill "$w" 2>/dev/null || true; '
@@ -376,7 +377,7 @@ class SSH:
             'test ! -L "$p"; t=$(mktemp "$d/.lg-debloat.XXXXXX"); '
             'trap \'rm -f "$t"\' EXIT; cat > "$t"; chmod 755 "$t"; chown 0:0 "$t"; '
             'mv -f "$t" "$p"',
-            value,
+            value.encode("utf-8"),
         )
 
 
@@ -661,7 +662,7 @@ def reapply(device, state, path, dry_run=False):
     """Write journaled values back while the TV holds their recorded original."""
     count, errors = 0, []
     for change in state["changes"]:
-        if change.get("status") not in ("pending", "applied"):
+        if change["kind"] == HOOK_KIND or change.get("status") not in ("pending", "applied"):
             continue
         try:
             current = device.read(change)
@@ -704,7 +705,7 @@ live() {
 		exit 0
 	}
 }
-luna() { (sleep 2) | luna-send -n 1 "$1" "$2" 2>/dev/null; }
+luna() { (sleep 2) | luna-send -w 8000 -n 1 "$1" "$2" 2>/dev/null; }
 # JSON with whitespace between tokens removed; text inside strings is kept.
 canon() {
 	awk '
@@ -788,6 +789,7 @@ restore_file() {
 	i=0
 	last=''
 	same=0
+	settled=''
 	dir=$(dirname "$1")
 	while [ "$i" -lt "$limit" ]; do
 		d=$(mtime "$dir")
@@ -797,27 +799,35 @@ restore_file() {
 			same=0
 			last="$d $a $b"
 		fi
-		[ "$same" -ge "$settle" ] && break
+		if [ "$same" -ge "$settle" ]; then
+			settled="$b"
+			break
+		fi
 		live
 		i=$((i + 1))
 		sleep "$pause"
 	done
 	live
-	if [ "$same" -lt "$settle" ]; then
-		log "$(basename "$1"): still changing, nothing done"
-	elif ! [ -f "$1" ]; then
+	if ! [ -f "$1" ] || [ -L "$1" ]; then
 		log "$(basename "$1"): missing, nothing done"
+	elif [ "$same" -lt "$settle" ]; then
+		log "$(basename "$1"): still changing, nothing done"
 	else
 		now=$(canon "$1")
 		if [ "$now" = "$3" ]; then
 			log "$(basename "$1"): already restored"
 		elif [ "$now" != "$2" ]; then
 			log "$(basename "$1"): unexpected content, left untouched"
+		elif [ "$(fingerprint "$1")" != "$settled" ]; then
+			log "$(basename "$1"): still changing, nothing done"
 		else
 			t="$1.lg-debloat"
 			m=$(mode "$1")
 			o=$(owner "$1")
-			if printf '%s\n' "$3" >"$t" && chmod "$m" "$t" && chown "$o" "$t" && mv -f "$t" "$1"; then
+			live
+			if [ "$(fingerprint "$1")" != "$settled" ]; then
+				log "$(basename "$1"): still changing, nothing done"
+			elif rm -f "$t" && printf '%s\n' "$3" >"$t" && chmod "$m" "$t" && chown "$o" "$t" && mv -f "$t" "$1"; then
 				log "$(basename "$1"): restored"
 			else
 				rm -f "$t"
@@ -856,7 +866,12 @@ def boot_hook(changes):
         HOOK_BODY,
         "(",
         "\tpid=$(sh -c 'echo $PPID')",
-        '\tprintf \'%s\\n\' "$pid" >"$pidfile.tmp" && mv -f "$pidfile.tmp" "$pidfile"',
+        '\tcase "$pid" in "" | *[!0-9]*) exit 1 ;; esac',
+        '\tif ! printf \'%s\\n\' "$pid" >"$pidfile.tmp" || ! mv -f "$pidfile.tmp" "$pidfile"; then',
+        '\t\trm -f "$pidfile.tmp"',
+        "\t\tlog 'stopped: failed to publish pid'",
+        "\t\texit 1",
+        "\tfi",
         "\tlive",
         "\tlog start",
     ]
@@ -868,7 +883,7 @@ def boot_hook(changes):
             "\ti=0",
             '\twhile [ "$i" -lt 80 ]; do',
             "\t\tpolicies=$(luna 'luna://com.webos.service.preloadmanager/getPreloadPolicy' '{}')",
-            '\t\tluna_ok "$policies" && break',
+            '\t\tluna_ok "$policies" && printf \'%s\\n\' "$policies" | canon | grep -q \'"applications":\\[{\' && break',
             "\t\tlive",
             "\t\ti=$((i + 1))",
             "\t\tsleep 3",
@@ -945,11 +960,6 @@ def install_hook(device, state, path, dry_run=False):
             + HOOK_PATH
             + "; inspect or remove it first"
         )
-    if change is None:
-        if not dry_run:
-            device.remote.hook_supported()
-            change = dict(kind=HOOK_KIND, label=HOOK_LABEL)
-            state["changes"].append(change)
     if current == script:
         if not dry_run and (
             change.get("status") != "applied" or "previous" in change
@@ -958,9 +968,13 @@ def install_hook(device, state, path, dry_run=False):
             change["status"] = "applied"
             save(path, state)
         return False
+    device.remote.hook_supported()
     if dry_run:
         print("Would install:", HOOK_LABEL)
         return True
+    if change is None:
+        change = dict(kind=HOOK_KIND, label=HOOK_LABEL)
+        state["changes"].append(change)
     # Appended last, so restore removes it before the values it protects.
     previous = current if current is not None else change.get("previous")
     change.update(before=None, after=script, status="pending")
@@ -1142,7 +1156,7 @@ def main():
                     print(
                         "Re-applied and verified: %d" % count
                         if count
-                        else "Nothing to re-apply; the TV matches the journal."
+                        else "No eligible changes to re-apply."
                     )
             elif args.action == "hook":
                 if args.remove:
@@ -1161,7 +1175,7 @@ def main():
                         else "Start-up hook installed and verified: " + HOOK_PATH
                     )
             else:
-                drift = applied = False
+                drift = reapply_drift = hook_drift = False
                 for change in state["changes"]:
                     expected = (
                         change["after"]
@@ -1171,15 +1185,21 @@ def main():
                     matches = device.read(change) == expected
                     print("MATCH" if matches else "DRIFT", change["label"])
                     drift |= not matches
-                    applied |= not matches and change.get("status") in (
-                        "pending",
-                        "applied",
-                    )
+                    if not matches and change.get("status") in ("pending", "applied"):
+                        if change["kind"] == HOOK_KIND:
+                            hook_drift = True
+                        else:
+                            reapply_drift = True
                 if drift:
                     # A restored journal has nothing left for reapply to put back.
+                    hints = []
+                    if reapply_drift:
+                        hints.append("reapply restores values the TV reset")
+                    if hook_drift:
+                        hints.append("hook / hook --remove manages the start-up hook")
                     raise Failure(
                         "Some recorded state no longer matches the TV"
-                        + ("; reapply restores values the TV reset" if applied else "")
+                        + ("; " + ", ".join(hints) if hints else "")
                     )
 
 

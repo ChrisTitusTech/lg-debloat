@@ -378,8 +378,8 @@ persisted preload configuration stayed changed; `status` reported two `DRIFT`
 lines. `reapply` restored both from the existing journal.
 
 `hook` then restored both on its own 37 seconds after it started at boot,
-after reading the preload policy and each file back; `status` matched every
-entry including the hook. A live `restore --dry-run` listed the hook first and
+after reading the preload policy back; `status` then read back and matched
+every entry including the hook. A live `restore --dry-run` listed the hook first and
 the eight values in reverse order. `restore` removed the hook and put every
 value back: the TV held its original single-entry block list and
 `general/adCookie` read `on`, and `status` matched all nine recorded

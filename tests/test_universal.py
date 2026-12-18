@@ -481,6 +481,17 @@ class Universal(unittest.TestCase):
             with self.assertRaisesRegex(m.Failure, "Concurrent change"):
                 m.reapply(d, state, path)
             self.assertEqual(len(r.writes), writes)
+            # A lost reply leaves status pending while the TV already holds after.
+            r.files[r.block] = copy.deepcopy(changes[0]["after"])
+            state["changes"][0]["status"] = "pending"
+            m.save(path, state)
+            writes = len(r.writes)
+            with self.quiet():
+                self.assertEqual(m.reapply(d, state, path), 0)
+            self.assertEqual(len(r.writes), writes)
+            self.assertEqual(
+                json.loads(path.read_text())["changes"][0]["status"], "applied"
+            )
             r.files[r.block] = copy.deepcopy(changes[0]["before"])
             state["changes"][0]["status"] = "pending"
             with self.quiet():
@@ -539,6 +550,8 @@ class Universal(unittest.TestCase):
                 m.install_hook(d, state, path)
             self.assertEqual(len(state["changes"]), len(changes))
             r.hook, r.hook_dir = None, False
+            with self.assertRaisesRegex(m.Failure, "unavailable"):
+                m.install_hook(d, state, path, dry_run=True)
             with self.assertRaisesRegex(m.Failure, "unavailable"):
                 m.install_hook(d, state, path)
             r.hook_dir = True
@@ -603,7 +616,13 @@ luna() { "$LUNA_SEND" -n 1 "$1" "$2" 2>/dev/null; }
     LUNA_SEND = r"""#!/bin/sh
 echo "$3 $4" >>"$T/calls"
 	case "$3" in
-	*getPreloadPolicy) cat "$T/policies" ;;
+	*getPreloadPolicy)
+		if [ -f "$T/bad_readback" ] && grep -q setPreloadPolicy "$T/calls" 2>/dev/null; then
+			cat "$T/bad_readback"
+		else
+			cat "$T/policies"
+		fi
+		;;
 	*setPreloadPolicy)
 		if [ "$(cat "$T/set_ok")" = true ]; then
 			sed 's/"isEnabled":true/"isEnabled":false/' "$T/policies" >"$T/policies.new" && mv "$T/policies.new" "$T/policies"
@@ -715,11 +734,18 @@ esac
             script, setup + call, LISTED=listed, SET_OK="true", SET_REPLY='{"returnValue": true}'
         )
         self.assertIn("com.webos.app.browser: restored", self.logged(t))
-        # Readback without top-level returnValue:true is not confirmed.
+        # Readback without top-level returnValue:true after a successful setter is not confirmed.
         bad = '{"returnValue":false,"applications":[{"id":"com.webos.app.browser","isEnabled":false,"returnValue":true}]}'
-        run, t = self.run_hook_functions(script, setup + call, LISTED=bad, SET_OK="true")
+        run, t = self.run_hook_functions(
+            script,
+            setup + 'printf %s "$BAD" >"$T/bad_readback"\n' + call,
+            LISTED=listed,
+            SET_OK="true",
+            BAD=bad,
+        )
         self.assertIn("com.webos.app.browser: not confirmed", self.logged(t))
-        self.assertEqual(setters(t), 0)
+        self.assertNotIn("com.webos.app.browser: restored", self.logged(t))
+        self.assertEqual(setters(t), 1)
         # Fresh policy is read on each call instead of reusing stale $policies.
         stale_call = '\npolicies=\'{"returnValue":true,"applications":[{"id":"com.webos.app.browser","isEnabled":false}]}\'; preload \'com.webos.app.browser\' true false\n'
         run, t = self.run_hook_functions(script, setup + stale_call, LISTED=listed, SET_OK="true")
@@ -764,9 +790,13 @@ esac
                 self.assertTrue(m.install_hook(d, state, path))
             self.assertEqual(r.hook, old_script)
             self.assertNotIn("previous", json.loads(path.read_text())["changes"][-1])
-            # Even when the script file is already absent, remove_hook must confirm worker stop.
+            # Even when the script file is already absent, remove_hook must confirm worker stop,
+            # and reapply must not reinstall the hook.
             r.hook = None
             r.hook_stuck = True
+            with self.quiet():
+                self.assertEqual(m.reapply(d, state, path), 0)
+            self.assertIsNone(r.hook)
             with self.assertRaisesRegex(m.Failure, "Cannot stop"):
                 m.remove_hook(d, state, path)
             self.assertEqual(
@@ -834,7 +864,7 @@ esac
             self.assertEqual(len(r.writes), writes)
             self.assertIn("Re-applied and verified: 2", invoke("reapply"))
             self.assertEqual(invoke("status").count("MATCH "), count)
-            self.assertIn("Nothing to re-apply", invoke("reapply"))
+            self.assertIn("No eligible changes to re-apply.", invoke("reapply"))
             self.assertIn("Would install:", invoke("hook", "--dry-run"))
             self.assertIsNone(r.hook)
             self.assertIn("installed and verified", invoke("hook"))
