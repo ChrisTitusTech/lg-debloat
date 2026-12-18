@@ -800,7 +800,7 @@ restore_file() {
 			last="$d $a $b"
 		fi
 		if [ "$same" -ge "$settle" ]; then
-			settled="$b"
+			settled="$last"
 			break
 		fi
 		live
@@ -818,14 +818,14 @@ restore_file() {
 			log "$(basename "$1"): already restored"
 		elif [ "$now" != "$2" ]; then
 			log "$(basename "$1"): unexpected content, left untouched"
-		elif [ "$(fingerprint "$1")" != "$settled" ]; then
+		elif [ "$(mtime "$dir") $(mtime "$1") $(fingerprint "$1")" != "$settled" ]; then
 			log "$(basename "$1"): still changing, nothing done"
 		else
 			t="$1.lg-debloat"
 			m=$(mode "$1")
 			o=$(owner "$1")
 			live
-			if [ "$(fingerprint "$1")" != "$settled" ]; then
+			if [ "$(mtime "$dir") $(mtime "$1") $(fingerprint "$1")" != "$settled" ]; then
 				log "$(basename "$1"): still changing, nothing done"
 			elif rm -f "$t" && printf '%s\n' "$3" >"$t" && chmod "$m" "$t" && chown "$o" "$t" && mv -f "$t" "$1"; then
 				log "$(basename "$1"): restored"
