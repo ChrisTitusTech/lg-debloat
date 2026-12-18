@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.2"
+VERSION = "0.3"
 HOOK_KIND = "boot-hook"
 HOOK_DIR = "/var/lib/webosbrew/init.d"
 # run-parts skips dotted names, so an interrupted write is never executed.
