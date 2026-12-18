@@ -3,26 +3,18 @@
 
 import argparse
 import copy
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 
 VERSION = "0.2"
-HOME_ID = "org.example.minimalhome"
-STOCK_HOME_ID = "com.webos.app.home"
-HOME_CONFIG = "com.webos.service.config"
-HOME_CHAIN = "com.webos.surfacemanager.keyFilters"
-HOME_HANDLER = "handleMinimalHome"
-HOME_FILTER = "/var/lib/lg-debloat-custom-home.js"
-APP_INSTALLER = "com.webos.appInstallService/dev/"
 HOOK_KIND = "boot-hook"
 HOOK_DIR = "/var/lib/webosbrew/init.d"
 # run-parts skips dotted names, so an interrupted write is never executed.
@@ -32,7 +24,7 @@ HOOK_PID = "/tmp/lg-debloat-hook.pid"
 HOOK_LABEL = "Restore reset values after each boot (Homebrew start-up hook)"
 
 PROTECTED = {
-    STOCK_HOME_ID,
+    "com.webos.app.home",
     "com.webos.app.fullhome",
     "com.webos.app.launcher",
     "com.palm.app.settings",
@@ -49,8 +41,9 @@ PROTECTED = {
     "com.webos.app.discovery",
     "com.webos.app.screensaver",
     "org.webosbrew.hbchannel",
+    "org.webosbrew.homechooser",
+    "com.ecklf.luma",
     "com.palmdts.devmode",
-    HOME_ID,
     "youtube.leanback.v4",
     "cdp-30",
 }
@@ -123,28 +116,6 @@ def luna_command(uri, payload, options):
         + " "
         + shlex.quote(json.dumps(payload, separators=(",", ":")))
     )
-
-
-def installer_result(output, uri, status):
-    for line in output:
-        if not line.strip():
-            continue
-        try:
-            result = json.loads(line)
-        except ValueError as exc:
-            raise Failure("Invalid TV app installer response") from exc
-        if not isinstance(result, dict):
-            raise Failure("Unexpected TV app installer response")
-        details = result.get("details")
-        if (
-            result.get("returnValue") is False
-            or (isinstance(details, dict) and "errorCode" in details)
-            or (status == 31 and result.get("statusValue") == 25)
-        ):
-            raise Failure("TV app installer rejected " + uri)
-        if result.get("statusValue") == status:
-            return result
-    raise Failure("TV app installer did not confirm completion of " + uri)
 
 
 class SSH:
@@ -323,66 +294,6 @@ class SSH:
             raise Failure("Unexpected Luna response type")
         return value
 
-    def installer_request(self, method, payload, status):
-        uri = APP_INSTALLER + method
-        command = luna_command(uri, dict(payload, subscribe=True), "-w 60000 -i")
-        # Keep stdin open and read past the initial subscription acknowledgment.
-        with (
-            subprocess.Popen(
-                ["ssh", "-tt"] + self.options + [self.target, command],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            ) as process,
-            ThreadPoolExecutor(max_workers=1) as pool,
-        ):
-            response = pool.submit(installer_result, process.stdout, uri, status)
-            try:
-                return response.result(timeout=65)
-            except FutureTimeout as exc:
-                raise Failure("Timed out awaiting TV app installer: " + method) from exc
-            finally:
-                if process.poll() is None:
-                    process.kill()
-
-    def install_home(self, package):
-        directory = self.run("mktemp -d /tmp/lg-debloat-home.XXXXXX").strip()
-        if not re.fullmatch(r"/tmp/lg-debloat-home\.[A-Za-z0-9]+", directory):
-            raise Failure("Unexpected temporary package directory on TV")
-        ipk = directory + "/home.ipk"
-        try:
-            self.run(
-                f"set -eu; cat > {ipk}; chmod 644 {ipk}; chmod 755 {directory}",
-                package,
-            )
-            response = self.installer_request(
-                "install", {"id": HOME_ID, "ipkUrl": ipk}, 30
-            )
-            details = response.get("details")
-            if not isinstance(details, dict) or details.get("packageId") != HOME_ID:
-                raise Failure("TV app installer reported an unexpected package ID")
-        finally:
-            self.run(f"rm -f {ipk}; rmdir {directory}")
-
-    def read_home_filter(self):
-        result = self.run(
-            f'set -eu; p={HOME_FILTER}; test ! -L "$p"; '
-            'if [ -e "$p" ]; then test -f "$p"; printf "file\\n"; cat "$p"; fi'
-        )
-        return result.removeprefix("file\n") if result else None
-
-    def write_home_filter(self, value):
-        if value is None:
-            self.run(f"rm -f {HOME_FILTER}")
-        else:
-            self.run(
-                f'set -eu; p={HOME_FILTER}; t=$(mktemp "$p.XXXXXX"); '
-                'trap \'rm -f "$t"\' EXIT; cat > "$t"; chmod 644 "$t"; '
-                'test ! -e "$p"; test ! -L "$p"; ln "$t" "$p"',
-                value,
-            )
-
     def read_file(self, path):
         path = validated_path(path)
         raw = self.run(
@@ -479,7 +390,6 @@ class Device:
     def __init__(self, remote):
         self.remote = remote
         self.sam = None
-        self.home_package = None
 
     def apps(self):
         for service in [
@@ -513,28 +423,6 @@ class Device:
         )
         return r.get("settings", {}).get(key) if r.get("returnValue") is True else None
 
-    def home_chain(self):
-        response = success(
-            self.remote.luna(
-                HOME_CONFIG + "/getConfigs", {"configNames": [HOME_CHAIN]}
-            ),
-            "Read Home key filters",
-        )
-        configs = response.get("configs")
-        chain = configs.get(HOME_CHAIN) if isinstance(configs, dict) else None
-        if not isinstance(chain, list) or not all(
-            isinstance(entry, dict) and isinstance(entry.get("handler"), str)
-            for entry in chain
-        ):
-            raise Failure("Unsupported Home key filter configuration")
-        return chain
-
-    def check_home_unrouted(self):
-        if any(custom_home_filter(entry) for entry in self.home_chain()):
-            raise Failure(
-                "Restore Home key routing before removing custom Home or its filter"
-            )
-
     def read(self, change):
         kind = change["kind"]
         if kind == "file":
@@ -547,17 +435,6 @@ class Device:
         if kind == "updates":
             r = self.remote.luna("org.webosbrew.hbchannel.service/getConfiguration", {})
             return r.get("blockUpdates") if r.get("returnValue") is True else None
-        if kind == "home-app":
-            home = self.apps().get(HOME_ID)
-            if home is None:
-                return None
-            if not isinstance(home.get("version"), str):
-                raise Failure("Cannot verify installed custom Home version")
-            return home["version"]
-        if kind == "home-filter":
-            return self.remote.read_home_filter()
-        if kind == "home-routing":
-            return self.home_chain()
         if kind == HOOK_KIND:
             return self.remote.read_hook()
         raise Failure("Unknown operation kind")
@@ -569,20 +446,6 @@ class Device:
             return
         if kind == "file":
             self.remote.write_file(change["path"], value)
-            return
-        if kind == "home-app":
-            if value is None:
-                self.check_home_unrouted()
-                self.remote.installer_request("remove", {"id": HOME_ID}, 31)
-            elif self.home_package is None:
-                raise Failure("Custom Home package is missing")
-            else:
-                self.remote.install_home(self.home_package)
-            return
-        if kind == "home-filter":
-            if value is None:
-                self.check_home_unrouted()
-            self.remote.write_home_filter(value)
             return
         if kind == "setting":
             uri = "com.webos.settingsservice/setSystemSettings"
@@ -596,115 +459,9 @@ class Device:
         elif kind == "updates":
             uri = "org.webosbrew.hbchannel.service/setConfiguration"
             payload = {"blockUpdates": value}
-        elif kind == "home-routing":
-            uri = HOME_CONFIG + "/setConfigs"
-            payload = {"configs": {HOME_CHAIN: value}}
         else:
             raise Failure("Unknown operation kind")
         success(self.remote.luna(uri, payload), change["label"])
-
-
-def custom_home_filter(entry):
-    return entry.get("handler") == HOME_HANDLER or entry.get("file") == HOME_FILTER
-
-
-def checkout_path():
-    return Path(__file__).resolve().parent
-
-
-def plan_home(device, apps):
-    if HOME_ID in apps:
-        raise Failure(
-            "Custom Home is already installed; use its original journal or manual rollback"
-        )
-    if STOCK_HOME_ID not in apps:
-        raise Failure(
-            "Custom Home requires the recognized LG Home app for the long-press fallback"
-        )
-    chain = device.home_chain()
-    if any(custom_home_filter(entry) for entry in chain):
-        raise Failure(
-            "Existing custom Home key routing found; use its original rollback before installing"
-        )
-    if [entry["handler"] for entry in chain[:2]] != [
-        "handleScreenSaver",
-        "handleAccessibility",
-    ]:
-        raise Failure("Unfamiliar Home key filter order; no changes made")
-    if device.remote.read_home_filter() is not None:
-        raise Failure(
-            "Custom Home filter file already exists; use its original recovery journal"
-        )
-
-    root = checkout_path()
-    try:
-        app = json.loads((root / "app/appinfo.json").read_text())
-        filter_source = (root / "tv/home/home-keyfilter.js").read_text()
-    except FileNotFoundError as exc:
-        raise Failure(
-            "--custom-home requires the full lg-debloat repository checkout"
-        ) from exc
-    version = app.get("version")
-    if (
-        app.get("id") != HOME_ID
-        or not isinstance(version, str)
-        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
-    ):
-        raise Failure("Unexpected custom Home app metadata")
-    entry = {"file": HOME_FILTER, "handler": HOME_HANDLER}
-    return [
-        dict(
-            kind="home-app", before=None, after=version, label="Install custom Home app"
-        ),
-        dict(
-            kind="home-filter",
-            before=None,
-            after=filter_source,
-            label="Install custom Home key filter",
-        ),
-        dict(
-            kind="home-routing",
-            before=chain,
-            after=chain[:2] + [entry] + chain[2:],
-            label="Route short Home press to custom Home and hold to LG Home",
-        ),
-    ]
-
-
-def build_home(version):
-    packager = shutil.which("ares-package")
-    if packager is None:
-        raise Failure("Install ares-package to build custom Home")
-    root = checkout_path()
-    with tempfile.TemporaryDirectory(prefix="lg-debloat-build-") as build_dir:
-        build = Path(build_dir)
-        shutil.copytree(root / "app", build / "app")
-        if not (build / "app/icon.png").is_file():
-            generator = build / "tools/generate-icon.py"
-            generator.parent.mkdir()
-            shutil.copyfile(root / "tools/generate-icon.py", generator)
-            result = subprocess.run(
-                [sys.executable, str(generator)],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if result.returncode or not (build / "app/icon.png").is_file():
-                raise Failure("Could not generate the custom Home icon")
-            (build / "app/icon.png").chmod(0o644)
-        result = subprocess.run(
-            [packager, str(build / "app"), "-o", str(build)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        package = build / f"{HOME_ID}_{version}_all.ipk"
-        if result.returncode or not package.is_file():
-            raise Failure(
-                "ares-package failed to build the custom Home IPK: "
-                + result.stderr.strip()
-            )
-        return package.read_bytes()
 
 
 def plan(
@@ -713,16 +470,10 @@ def plan(
     region=None,
     keep=(),
     block_updates=False,
-    custom_home=False,
     disable_auto_power_sync=False,
 ):
     apps = device.apps()
     changes, notes = [], []
-    if custom_home:
-        changes.extend(plan_home(device, apps))
-        notes.append(
-            "Custom Home opens with the Home button. There is no delayed startup launch."
-        )
     targets = HIDE + (EXTRAS if profile == "minimal" else [])
     targets = [a for a in targets if a in apps and a not in keep and not protected(a)]
     files = device.remote.list_blocks()
@@ -730,39 +481,41 @@ def plan(
         if not ID.fullmatch(region):
             raise Failure("Invalid region name")
         files = [f for f in files if PurePosixPath(f).stem == region]
-    if len(files) == 1:
-        path = files[0]
-        key = BLOCK_DIRS.get(str(PurePosixPath(path).parent))
-        original = device.remote.read_file(path)
-        if (
-            not key
-            or not isinstance(original, dict)
-            or not isinstance(original.get(key), list)
-            or not all(isinstance(x, str) for x in original[key])
-        ):
-            raise Failure("Unrecognized app-block schema; no changes made")
-        updated = copy.deepcopy(original)
-        updated[key] += [a for a in targets if a not in updated[key]]
-        if updated != original:
-            changes.append(
-                dict(
-                    kind="file",
-                    path=path,
-                    before=original,
-                    after=updated,
-                    label="Hide installed app entries ("
-                    + key
-                    + "): "
-                    + ", ".join(a for a in targets if a not in original[key]),
-                )
+    if files:
+        regions = {PurePosixPath(f).stem for f in files}
+        parents = [str(PurePosixPath(f).parent) for f in files]
+        if len(regions) > 1 or len(parents) != len(set(parents)):
+            raise Failure(
+                "Multiple block lists discovered; choose an explicit --region or inspect layouts"
             )
-    elif len(files) > 1:
-        raise Failure(
-            "Multiple block lists discovered; choose an explicit --region or inspect layouts"
-        )
+        for path in files:
+            key = BLOCK_DIRS.get(str(PurePosixPath(path).parent))
+            original = device.remote.read_file(path)
+            if (
+                not key
+                or not isinstance(original, dict)
+                or not isinstance(original.get(key), list)
+                or not all(isinstance(x, str) for x in original[key])
+            ):
+                raise Failure("Unrecognized app-block schema; no changes made")
+            updated = copy.deepcopy(original)
+            updated[key] += [a for a in targets if a not in updated[key]]
+            if updated != original:
+                changes.append(
+                    dict(
+                        kind="file",
+                        path=path,
+                        before=original,
+                        after=updated,
+                        label="Hide installed app entries ("
+                        + key
+                        + "): "
+                        + ", ".join(a for a in targets if a not in original[key]),
+                    )
+                )
     else:
         notes.append(
-            "App hiding skipped: no single existing regional block-list file found."
+            "App hiding skipped: no matching existing regional block-list file found."
         )
     policies = device.preloads()
     if policies is None:
@@ -907,14 +660,6 @@ def apply(device, changes, path, binding):
 def reapply(device, state, path, dry_run=False):
     """Write journaled values back while the TV holds their recorded original."""
     count, errors = 0, []
-    app = next(
-        (
-            c
-            for c in state["changes"]
-            if c["kind"] == "home-app" and c.get("status") in ("pending", "applied")
-        ),
-        None,
-    )
     for change in state["changes"]:
         if change.get("status") not in ("pending", "applied"):
             continue
@@ -928,17 +673,6 @@ def reapply(device, state, path, dry_run=False):
             if current != change["before"]:
                 raise Failure(
                     "Concurrent change; refusing to overwrite: " + change["label"]
-                )
-            # Only apply can build the app; never route Home presses to it
-            # unless the recorded version is installed.
-            if change["kind"] == "home-app" or (
-                change["kind"] in ("home-filter", "home-routing")
-                and app is not None
-                and device.read(app) != app["after"]
-            ):
-                raise Failure(
-                    "Custom Home needs apply --custom-home from a full checkout: "
-                    + change["label"]
                 )
             if dry_run:
                 print("Would re-apply:", change["label"])
@@ -1278,11 +1012,6 @@ def main():
         help="Opt in to Homebrew update-host blocking",
     )
     parser.add_argument(
-        "--custom-home",
-        action="store_true",
-        help="Install this checkout's Home launcher and remap a short Home-button press",
-    )
-    parser.add_argument(
         "--disable-auto-power-sync",
         action="store_true",
         help="Disable linked HDMI power control without changing SIMPLINK",
@@ -1296,8 +1025,6 @@ def main():
     args = parser.parse_args()
     if args.remove and args.action != "hook":
         parser.error("--remove is only used with hook")
-    if args.custom_home and args.action not in ("plan", "apply"):
-        parser.error("--custom-home is only used with plan or apply")
     if args.disable_auto_power_sync and args.action not in ("plan", "apply"):
         parser.error("--disable-auto-power-sync is only used with plan or apply")
     os.umask(0o077)
@@ -1310,7 +1037,6 @@ def main():
                 args.region,
                 args.keep,
                 args.block_updates,
-                custom_home=args.custom_home,
                 disable_auto_power_sync=args.disable_auto_power_sync,
             )
             for change in changes:
@@ -1319,13 +1045,6 @@ def main():
                 print("NOTE:", note)
             print("Planned operations:", len(changes))
             if args.action == "apply" and not args.dry_run and changes:
-                if args.custom_home:
-                    version = next(
-                        change["after"]
-                        for change in changes
-                        if change["kind"] == "home-app"
-                    )
-                    device.home_package = build_home(version)
                 apply(device, changes, args.state, remote.binding)
                 print(
                     "Applied and verified. Keep the private recovery journal:",

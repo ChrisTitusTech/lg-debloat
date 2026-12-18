@@ -110,8 +110,6 @@ def main():
     parser.add_argument('--host', help='TV root SSH hostname, IP or alias')
     parser.add_argument('--identity', help='Root SSH private key path')
     parser.add_argument('--known-hosts', help='Trusted SSH known_hosts file')
-    parser.add_argument('--custom-home', action='store_true',
-                        help='Also check tools needed to package custom Home')
     parser.add_argument('--check-only', action='store_true',
                         help='Skip prompts and never open a browser')
     parser.add_argument('--webos', help='LG webOS version, such as 2.0 or 4.5')
@@ -166,16 +164,11 @@ def main():
     failed = sys.version_info < (3, 9)
     print(('MISSING' if failed else 'OK') + ': Python 3.9+')
     commands = ['git', 'ssh', 'ssh-keygen', 'node', 'npm', 'ares-setup-device', 'ares-novacom']
-    if args.custom_home:
-        commands += ['ares-package']
     for command in commands:
         found = shutil.which(command)
         print(('OK' if found else 'MISSING') + ': ' + command)
         failed |= found is None
     print('Install missing Python, Git and OpenSSH using your OS package manager.')
-    if args.custom_home:
-        print('Install Node.js/npm, then install the webOS CLI:')
-        print('  npm install -g @webos-tools/cli')
     if not args.host and not args.check_only:
         args.host = input('TV IP address (shown in TV network settings): ').strip().removeprefix('root@')
     if not args.host:
@@ -219,8 +212,6 @@ def main():
         command += ['--identity', args.identity]
     if args.known_hosts:
         command += ['--known-hosts', args.known_hosts]
-    if args.custom_home:
-        command += ['--custom-home']
     print('Requirements checked. Run this from the repository folder:')
     if os.environ.get('LG_DEBLOAT_NODE_BIN'):
         print('export PATH=' + shlex.quote(os.environ['LG_DEBLOAT_NODE_BIN']) + ':"$PATH"')

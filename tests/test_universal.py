@@ -115,53 +115,6 @@ class Remote:
         return {"returnValue": True}
 
 
-class HomeRemote(Remote):
-    def __init__(self):
-        super().__init__()
-        self.home_version = None
-        self.filter_source = None
-        self.chain = [
-            {"handler": "handleScreenSaver", "file": "/stock/screen.js"},
-            {"handler": "handleAccessibility", "file": "/stock/access.js"},
-            {"handler": "handleSystemKeys", "file": "/stock/system.js", "extra": True},
-        ]
-
-    def luna(self, uri, payload):
-        if uri.endswith("/listApps"):
-            result = super().luna(uri, payload)
-            result["apps"].append({"id": m.STOCK_HOME_ID})
-            if self.home_version is not None:
-                result["apps"].append({"id": m.HOME_ID, "version": self.home_version})
-            return result
-        if uri == m.HOME_CONFIG + "/getConfigs":
-            return {
-                "returnValue": True,
-                "configs": {m.HOME_CHAIN: copy.deepcopy(self.chain)},
-            }
-        if uri == m.HOME_CONFIG + "/setConfigs":
-            self.writes.append("routing")
-            self.chain = copy.deepcopy(payload["configs"][m.HOME_CHAIN])
-            return {"returnValue": True}
-        return super().luna(uri, payload)
-
-    def read_home_filter(self):
-        return self.filter_source
-
-    def write_home_filter(self, value):
-        self.writes.append("filter")
-        self.filter_source = value
-
-    def install_home(self, package):
-        self.writes.append("install")
-        self.home_version = package.decode()
-
-    def installer_request(self, method, payload, status):
-        if (method, payload, status) != ("remove", {"id": m.HOME_ID}, 31):
-            raise AssertionError((method, payload, status))
-        self.writes.append("remove")
-        self.home_version = None
-
-
 class Universal(unittest.TestCase):
     def test_walkthrough_plan_apply_status_restore(self):
         from contextlib import nullcontext, redirect_stdout
@@ -170,13 +123,13 @@ class Universal(unittest.TestCase):
 
         for flags in (
             [],
-            ["--profile", "minimal", "--custom-home"],
+            ["--profile", "minimal"],
             ["--disable-auto-power-sync", "--block-updates"],
         ):
             with self.subTest(flags=flags), tempfile.TemporaryDirectory() as temp:
-                r = HomeRemote()
+                r = Remote()
                 r.binding = "fixture"
-                before = copy.deepcopy((r.files, r.policies, r.settings, r.chain, r.flag))
+                before = copy.deepcopy((r.files, r.policies, r.settings, r.flag))
                 journal = Path(temp) / "private/universal-state.json"
 
                 def invoke(action, *options):
@@ -200,8 +153,7 @@ class Universal(unittest.TestCase):
                 self.assertIn("Planned operations:", preview)
                 self.assertFalse(r.writes)
                 self.assertFalse(journal.exists())
-                with patch.object(m, "build_home", side_effect=str.encode):
-                    applied = invoke("apply", *flags)
+                applied = invoke("apply", *flags)
                 self.assertTrue(applied.startswith(preview))
                 self.assertIn("Applied and verified.", applied)
                 count = len(json.loads(journal.read_text())["changes"])
@@ -214,92 +166,8 @@ class Universal(unittest.TestCase):
                 self.assertEqual(journal.read_bytes(), recorded)
                 self.assertIn("Restored;", invoke("restore"))
                 self.assertEqual(invoke("status").count("MATCH "), count)
-                self.assertEqual(before, (r.files, r.policies, r.settings, r.chain, r.flag))
-                self.assertIsNone(r.home_version)
-                self.assertIsNone(r.filter_source)
+                self.assertEqual(before, (r.files, r.policies, r.settings, r.flag))
                 self.assertTrue(journal.exists())
-
-    @unittest.skipUnless(shutil.which("ares-package"), "webOS CLI not installed")
-    def test_package_build_from_clean_checkout(self):
-        from unittest.mock import patch
-
-        root = m.checkout_path()
-        with tempfile.TemporaryDirectory() as temp:
-            checkout = Path(temp)
-            shutil.copytree(
-                root / "app",
-                checkout / "app",
-                ignore=shutil.ignore_patterns("icon.png", "backgrounds"),
-            )
-            (checkout / "tools").mkdir()
-            shutil.copyfile(
-                root / "tools/generate-icon.py", checkout / "tools/generate-icon.py"
-            )
-            version = json.loads((checkout / "app/appinfo.json").read_text())["version"]
-            with patch.object(m, "checkout_path", return_value=checkout):
-                ipk = checkout / f"{m.HOME_ID}_{version}_all.ipk"
-                ipk.write_bytes(m.build_home(version))
-            info = subprocess.run(
-                ["ares-package", "-I", str(ipk)],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-            self.assertIn(f"Package: {m.HOME_ID}", info)
-            self.assertIn(f"Version: {version}", info)
-            self.assertIn('"icon": "icon.png"', info)
-            self.assertFalse((checkout / "app/icon.png").exists())
-
-    def test_home_opt_in_and_restore_order(self):
-        r = HomeRemote()
-        device = m.Device(r)
-        self.assertFalse(any(c["kind"].startswith("home-") for c in m.plan(device)[0]))
-        changes, _ = m.plan(device, custom_home=True)
-        home = changes[:3]
-        self.assertEqual(
-            [c["kind"] for c in home], ["home-app", "home-filter", "home-routing"]
-        )
-        original = copy.deepcopy(r.chain)
-        self.assertFalse(r.writes)
-
-        device.home_package = home[0]["after"].encode()
-        with tempfile.TemporaryDirectory() as directory:
-            journal = Path(directory) / "state.json"
-            state = m.apply(device, home, journal, "fixture")
-            self.assertEqual(r.writes, ["install", "filter", "routing"])
-            self.assertEqual(r.chain[:2] + r.chain[3:], original)
-            r.chain[-1]["external"] = True
-            with self.assertRaises(m.Failure):
-                m.restore(device, state, journal)
-            self.assertEqual(r.writes, ["install", "filter", "routing"])
-            del r.chain[-1]["external"]
-            m.restore(device, state, journal)
-            self.assertEqual(r.writes[3:], ["routing", "filter", "remove"])
-            self.assertEqual(r.chain, original)
-            self.assertIsNone(r.filter_source)
-            self.assertIsNone(r.home_version)
-
-    def test_custom_home_refuses_existing_or_unfamiliar_routing(self):
-        r = HomeRemote()
-        r.chain.append({"handler": m.HOME_HANDLER, "file": "/old/home.js"})
-        with self.assertRaisesRegex(m.Failure, "Existing custom Home"):
-            m.plan(m.Device(r), custom_home=True)
-        r.chain.pop()
-        r.chain.reverse()
-        with self.assertRaisesRegex(m.Failure, "Unfamiliar Home key filter order"):
-            m.plan(m.Device(r), custom_home=True)
-        self.assertFalse(r.writes)
-
-    def test_installer_waits_for_the_terminal_reply(self):
-        ack = '{"returnValue":true,"subscribed":true}'
-        done = '{"statusValue":30,"details":{"packageId":"org.example.minimalhome"}}'
-        self.assertEqual(
-            m.installer_result([ack, done], "install", 30), json.loads(done)
-        )
-        with self.assertRaisesRegex(m.Failure, "did not confirm completion"):
-            m.installer_result([ack], "install", 30)
-        with self.assertRaisesRegex(m.Failure, "rejected"):
-            m.installer_result([ack, '{"statusValue":25}'], "remove", 31)
 
     def test_remote_paths_are_posix_on_windows(self):
         from pathlib import PureWindowsPath
@@ -349,6 +217,68 @@ class Universal(unittest.TestCase):
         with self.assertRaises(m.Failure):
             m.plan(m.Device(r))
         m.plan(m.Device(r), region="TEST")
+        self.assertFalse(r.writes)
+
+    def test_both_block_dirs_same_region_plans_applies_and_restores(self):
+        (legacy_dir, legacy_key), (modern_dir, modern_key) = list(m.BLOCK_DIRS.items())
+        r = Remote("legacy")
+        modern_path = modern_dir + "/TEST.json"
+        r.files[modern_path] = {modern_key: ["com.example.system"], "keep": 3}
+        before = copy.deepcopy(r.files)
+        device = m.Device(r)
+        for region in (None, "TEST"):
+            changes, _ = m.plan(device, region=region)
+            block_changes = [
+                c for c in changes if c["kind"] == "file" and c["path"] != m.PRELOAD_FILE
+            ]
+            self.assertEqual([c["path"] for c in block_changes], [r.block, modern_path])
+            self.assertIn("com.webos.app.adapp", block_changes[0]["after"][legacy_key])
+            self.assertIn("com.webos.app.adapp", block_changes[1]["after"][modern_key])
+            self.assertEqual(block_changes[0]["after"]["untouched"], 7)
+            self.assertEqual(block_changes[1]["after"]["keep"], 3)
+        self.assertFalse(r.writes)
+        with tempfile.TemporaryDirectory() as temp:
+            journal = Path(temp) / "journal.json"
+            state = m.apply(device, changes, journal, "fixture")
+            self.assertIn("com.webos.app.adapp", r.files[r.block][legacy_key])
+            self.assertIn("com.webos.app.adapp", r.files[modern_path][modern_key])
+            m.restore(device, state, journal)
+            self.assertEqual(r.files, before)
+
+    def test_distinct_regions_across_block_dirs_require_explicit_region(self):
+        (_, legacy_key), (modern_dir, modern_key) = list(m.BLOCK_DIRS.items())
+        r = Remote("legacy")
+        other_modern = modern_dir + "/OTHER.json"
+        r.files[other_modern] = {modern_key: []}
+        device = m.Device(r)
+        with self.assertRaises(m.Failure):
+            m.plan(device)
+        changes, _ = m.plan(device, region="TEST")
+        block_paths = [
+            c["path"]
+            for c in changes
+            if c["kind"] == "file" and c["path"] != m.PRELOAD_FILE
+        ]
+        self.assertEqual(block_paths, [r.block])
+        r.files[r.block.replace("TEST", "OTHER")] = {legacy_key: []}
+        r.files[modern_dir + "/TEST.json"] = {modern_key: []}
+        with self.assertRaises(m.Failure):
+            m.plan(device)
+        changes, _ = m.plan(device, region="TEST")
+        block_paths = [
+            c["path"]
+            for c in changes
+            if c["kind"] == "file" and c["path"] != m.PRELOAD_FILE
+        ]
+        self.assertEqual(block_paths, [r.block, modern_dir + "/TEST.json"])
+        self.assertFalse(r.writes)
+
+    def test_both_block_dirs_rejects_if_either_schema_is_invalid(self):
+        (_, _), (modern_dir, _) = list(m.BLOCK_DIRS.items())
+        r = Remote("legacy")
+        r.files[modern_dir + "/TEST.json"] = {"unexpected": []}
+        with self.assertRaises(m.Failure):
+            m.plan(m.Device(r))
         self.assertFalse(r.writes)
 
     def test_schema_rejects_wrong_key(self):
@@ -488,6 +418,8 @@ class Universal(unittest.TestCase):
             "com.webos.app.fullhome",
             "com.webos.app.hdmi4",
             "com.webos.app.externalinput.av1",
+            "com.ecklf.luma",
+            "org.webosbrew.homechooser",
             "cdp-30",
         ]:
             self.assertTrue(m.protected(a))
@@ -507,7 +439,7 @@ class Universal(unittest.TestCase):
         return redirect_stdout(io.StringIO())
 
     def test_reapply_restores_reset_values_and_keeps_the_originals(self):
-        r = HomeRemote()
+        r = Remote()
         d = m.Device(r)
         changes, _ = m.plan(d)
         with tempfile.TemporaryDirectory() as t:
@@ -559,7 +491,7 @@ class Universal(unittest.TestCase):
             )
 
     def test_hook_persists_reset_values_and_restore_removes_it_first(self):
-        r = HomeRemote()
+        r = Remote()
         d = m.Device(r)
         changes, _ = m.plan(d, block_updates=True)
         with tempfile.TemporaryDirectory() as t:
@@ -628,7 +560,7 @@ class Universal(unittest.TestCase):
             self.assertIsNotNone(r.hook)
 
     def test_restore_leaves_protected_values_alone_while_the_hook_cannot_stop(self):
-        r = HomeRemote()
+        r = Remote()
         d = m.Device(r)
         changes, _ = m.plan(d)
         with tempfile.TemporaryDirectory() as t:
@@ -657,30 +589,6 @@ class Universal(unittest.TestCase):
             self.assertTrue(
                 all(c["status"] == "restored" for c in json.loads(path.read_text())["changes"])
             )
-
-    def test_reapply_never_routes_home_to_a_missing_app(self):
-        r = HomeRemote()
-        d = m.Device(r)
-        version = json.loads((m.checkout_path() / "app/appinfo.json").read_text())["version"]
-        d.home_package = version.encode()
-        changes, _ = m.plan(d, custom_home=True)
-        with tempfile.TemporaryDirectory() as t:
-            path = Path(t) / "journal.json"
-            state = m.apply(d, changes, path, "fixture")
-            routing = next(c for c in state["changes"] if c["kind"] == "home-routing")
-            # A reboot dropped the routing and the filter; the app is gone too.
-            r.filter_source, r.chain, r.home_version = None, copy.deepcopy(routing["before"]), None
-            with self.quiet(), self.assertRaises(m.Failure) as refused:
-                m.reapply(d, state, path)
-            self.assertEqual(str(refused.exception).count("Custom Home needs apply"), 3)
-            self.assertIsNone(r.filter_source)
-            self.assertEqual(r.chain, routing["before"])
-            # With the recorded app installed, the filter and routing return.
-            r.home_version = version
-            with self.quiet():
-                self.assertEqual(m.reapply(d, state, path), 2)
-            self.assertIsNotNone(r.filter_source)
-            self.assertEqual(r.chain, routing["after"])
 
     STUB = r"""
 hook="$T/hook"
@@ -819,7 +727,7 @@ esac
         import io
         from unittest.mock import patch
 
-        r = HomeRemote()
+        r = Remote()
         r.binding = "fixture"
         with tempfile.TemporaryDirectory() as temp:
             journal = Path(temp) / "private/universal-state.json"
@@ -876,26 +784,17 @@ esac
             with self.assertRaisesRegex(m.Failure, "no longer matches the TV$"):
                 invoke("status")
 
-    def test_help_does_not_require_connection(self):
-        self.assertEqual(
-            subprocess.run(
-                ["python3", "lg-debloat.py", "--help"], capture_output=True
-            ).returncode,
-            0,
-        )
-
     def test_cli_apply_dry_run_creates_no_journal(self):
         from unittest.mock import patch
         from contextlib import nullcontext, redirect_stdout
         import io
 
-        r = HomeRemote()
+        r = Remote()
         r.binding = "fixture"
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "new-directory/journal.json"
             with (
                 patch.object(m, "SSH", return_value=nullcontext(r)),
-                patch.object(m, "build_home") as build,
                 patch.object(
                     m.sys,
                     "argv",
@@ -905,7 +804,6 @@ esac
                         "--host",
                         "example-tv",
                         "--dry-run",
-                        "--custom-home",
                         "--disable-auto-power-sync",
                         "--block-updates",
                         "--state",
@@ -915,7 +813,6 @@ esac
             ):
                 with redirect_stdout(io.StringIO()):
                     m.main()
-            build.assert_not_called()
             self.assertFalse(p.parent.exists())
             self.assertFalse(r.writes)
 

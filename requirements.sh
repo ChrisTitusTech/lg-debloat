@@ -85,7 +85,7 @@ if [ -n "${LG_DEBLOAT_NODE_BIN:-}" ]; then
 	# shellcheck disable=SC2016
 	python3 -c 'import os, shlex; print("export PATH=" + shlex.quote(os.environ["LG_DEBLOAT_NODE_BIN"]) + ":\"$PATH\"")'
 fi
-if ! command -v ares-setup-device >/dev/null 2>&1 || ! command -v ares-novacom >/dev/null 2>&1 || ! command -v ares-package >/dev/null 2>&1; then
+if ! command -v ares-setup-device >/dev/null 2>&1 || ! command -v ares-novacom >/dev/null 2>&1; then
 	if [ -n "${node_prefix:-}" ]; then
 		npm install -g --prefix "$node_prefix" @webos-tools/cli
 	else

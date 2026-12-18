@@ -104,9 +104,7 @@ does not remove these apps.
   not byte-for-byte.
 - Some TVs regenerate the regional block list and reset runtime-only preload
   policies while booting. `reapply` writes journaled values back only while the
-  TV holds the recorded original and refuses anything else. It never reinstalls
-  custom Home, and replays its key filter and routing only while the recorded
-  app version is installed.
+  TV holds the recorded original and refuses anything else.
 - `hook` stores a Homebrew `init.d` script generated from the journal. At boot
   it sets a preload policy only while that application's policy is the recorded
   original, and logs success only after reading the new policy back. It rewrites
@@ -123,7 +121,7 @@ does not remove these apps.
   host-key binding. If a response times out, keep the journal and let the
   installer finish before checking status or restoring.
 
-For the standalone release (without custom Home), download on the workstation:
+For the standalone script, download on the workstation:
 
 ```sh
 mkdir -p lg-debloat
@@ -135,91 +133,53 @@ python3 lg-debloat.py --version
 To verify the download, get both assets from the same version's release page
 and run `sha256sum -c SHA256SUMS`. Keep existing journals when updating.
 
-## Manual Home and advertising
+## Replacement Home screen and manual advertising overlays
 
-Use the README's `--custom-home` for automated Home installation. The manual setup additionally includes advertising bind mounts and a Homebrew boot hook. The original ad/Brand Shop files remain on read-only firmware; this does not reclaim space.
+For a replacement Home screen, install **[Luma](https://github.com/ecklf/lg-luma)**
+and **[Home Chooser](https://github.com/webosbrew/home-chooser)** from Homebrew
+Channel (see the [README](../README.md#3-replacement-home-screen-luma)).
 
-### Save the original settings
+The manual advertising setup in `tv/home/` additionally provides bind-mount
+overlays for `com.webos.app.adapp` and `com.webos.app.brandshop` under
+`/mnt/otncabi/usr/palm/applications/` plus a Homebrew boot hook. The original
+files remain on read-only firmware; this does not reclaim space.
 
-Before touching the launcher, save the current key-filter chain and only the settings being changed. In an interactive root shell:
+### Save original advertising settings
+
+Before applying `tv/home/settings-set.json`, save the current values in an
+interactive root shell as `settings-restore.json`:
 
 ```sh
-luna-send -n 1 -f luna://com.webos.service.config/getConfigs '{"configNames":["com.webos.surfacemanager.keyFilters"]}'
 luna-send -n 1 -f luna://com.webos.settingsservice/getSystemSettings '{"category":"general","keys":["adCookie","homePromotion","welcomeFeature"]}'
 ```
 
-Save the JSON responses as `private/keyfilters.json` and `private/general.json` on the workstation. Prepare narrowly scoped restoration payloads from your own TV:
-
-```sh
-python3 tools/prepare-home.py private/keyfilters.json private/general.json private/home-config
-```
-
-Review the resulting files. The helper requires the observed screen-saver/accessibility filter ordering and refuses unfamiliar layouts. It does not modify the TV.
-
-`tv/home/overlays/` contains inert pages for
-`com.webos.app.adapp` and `com.webos.app.brandshop` under
-`/mnt/otncabi/usr/palm/applications/`. The settings payload disables
-`adCookie`, `homePromotion` and `welcomeFeature`. Keep core TV, input,
-media and DRM services. LG restored `homeAutoLaunch` on the reference TV;
-the project does not depend on changing it or `defaultApps.home`.
-
-### Build and install the launcher
-
-```sh
-python3 tools/generate-icon.py
-python3 tools/download-backgrounds.py
-mkdir -p dist
-ares-package app -o dist
-```
-
-Photos are optional and checked against the manifest; only the current
-image is loaded, with a dark fallback. Selection is based on the local
-calendar day, stable all day, repeating every seven days. No wallpaper
-network requests occur on the TV. See [NOTICE](../NOTICE) and
-[photo sources](../assets/landscapes.json).
-
-On a TV with an established authenticated Developer Mode app installer:
-
-```sh
-ares-install --device TV dist/org.example.minimalhome_1.0.0_all.ipk
-ares-launch --device TV org.example.minimalhome
-```
-
-Do not reinstall Developer Mode merely to package or install Home on a
-rooted system. Use the portable `--custom-home` option for a rooted TV.
-The native key filter must be placed after the screen-saver and accessibility
-handlers, preserving the remaining chain. Short Home press opens custom
-Home; hold Home at least 1.5 seconds for LG Home. Streaming tiles close
-custom Home before requesting YouTube/Plex launches.
-
 ### Manual staging and activation
 
-After checking each target and backup, copy the `tv/home/` contents to `/var/lib/lg-debloat/home/` and the three generated JSON payloads into that same directory. For example, from the workstation:
+After checking each target and backup, copy the `tv/home/` contents and your
+saved `settings-restore.json` to `/var/lib/lg-debloat/home/`:
 
 ```sh
 ssh -S "$TV_SOCKET" "root@$TV_HOST" 'mkdir -p /var/lib/lg-debloat/home'
 scp -O -r -o ControlPath="$TV_SOCKET" tv/home/. "root@$TV_HOST:/var/lib/lg-debloat/home/"
-scp -O -o ControlPath="$TV_SOCKET" private/home-config/*.json "root@$TV_HOST:/var/lib/lg-debloat/home/"
 ```
 
-In the interactive root shell, apply one stage at a time and inspect every response:
+In the interactive root shell, apply and inspect each response:
 
 ```sh
 sh /var/lib/lg-debloat/home/apply-overlays.sh
 luna-send -n 1 -f luna://com.webos.settingsservice/setSystemSettings "$(cat /var/lib/lg-debloat/home/settings-set.json)"
-luna-send -n 1 -f luna://com.webos.service.config/setConfigs "$(cat /var/lib/lg-debloat/home/keyfilters-set.json)"
-luna-send -n 1 -f luna://com.webos.applicationManager/launch '{"id":"org.example.minimalhome"}'
 ```
 
 Only after those checks pass, install the executable boot hook:
 
 ```sh
 chmod 700 /var/lib/lg-debloat/home/*.sh
-cp /var/lib/lg-debloat/home/boot.sh /var/lib/webosbrew/init.d/40-lg-minimal-home
-chmod 700 /var/lib/webosbrew/init.d/40-lg-minimal-home
+cp /var/lib/lg-debloat/home/boot.sh /var/lib/webosbrew/init.d/40-lg-advertising
+chmod 700 /var/lib/webosbrew/init.d/40-lg-advertising
 ```
 
-The hook mounts the advertising overlays and reapplies the advertising settings. Short-press Home to open the custom launcher after power-on. The key-filter configuration persists through configd. An older hook opened Home automatically after a delay, which could take focus from an app you had already launched. Replace the installed hook with the current version if you used the older setup.
+The hook mounts the advertising overlays and reapplies the advertising settings
+on boot.
 
 ## Manual AirPlay and optional apps
 
@@ -451,18 +411,13 @@ HDMI 1; optical audio does not carry HDMI-CEC commands.
 | Path | Contents |
 | --- | --- |
 | `lg-debloat.py` | Portable Python/SSH tool |
-| `app/` | ES5-compatible webOS launcher |
 | `tv/` | Firmware-specific manual scripts and inert overlays |
-| `assets/landscapes.json` | Pinned public photo sources |
 | `tools/`, `tests/` | Local utilities and automated checks |
 
-Run local validation from the checkout. Requires Python, Node.js, ShellCheck
-and shfmt; add LG's `ares-package` to build Home.
+Run local validation from the checkout. Requires Python, ShellCheck, and shfmt.
 
 ```sh
 sh tools/check.sh
-python3 tools/generate-icon.py
-ares-package app -o dist
 ```
 
 Keep keys, pairing tokens, household identifiers, raw diagnostics, backups,
