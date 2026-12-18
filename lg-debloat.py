@@ -349,6 +349,13 @@ class SSH:
         )
         return result.removeprefix("file\n") if result else None
 
+    def hook_executable(self):
+        try:
+            self.run(f"test -x {HOOK_PATH}")
+            return True
+        except Failure:
+            return False
+
     def remove_hook(self):
         # Removing the script stops future boots. A copy this boot started
         # publishes its PID, so stop it and wait until it is gone.
@@ -363,7 +370,7 @@ class SSH:
                 'if kill -0 "$w" 2>/dev/null; then exit 1; fi; fi; '
                 f"rm -f {HOOK_PID} {HOOK_PID}.tmp"
             )
-        except Failure as exc:
+        except (Failure, subprocess.TimeoutExpired) as exc:
             raise Failure(
                 "Cannot stop a running start-up hook; no values restored"
             ) from exc
@@ -697,9 +704,18 @@ def reapply(device, state, path, dry_run=False):
     return count
 
 
-HOOK_FUNCTIONS = r'''log() { echo "$(date '+%H:%M:%S') $*" >>"$logfile"; }
+HOOK_FUNCTIONS = r'''stop=0
+slp=''
+log() { echo "$(date '+%H:%M:%S') $*" >>"$logfile"; }
+snooze() {
+	[ "$1" -le 0 ] 2>/dev/null && return 0
+	sleep "$1" &
+	slp=$!
+	wait "$slp" 2>/dev/null || true
+	slp=''
+}
 live() {
-	[ -f "$hook" ] || {
+	[ "$stop" -eq 0 ] && [ -f "$hook" ] || {
 		rm -f "$pidfile" "$pidfile.tmp"
 		log 'stopped: hook removed'
 		exit 0
@@ -790,6 +806,7 @@ restore_file() {
 	last=''
 	same=0
 	settled=''
+	settled_file=''
 	dir=$(dirname "$1")
 	while [ "$i" -lt "$limit" ]; do
 		d=$(mtime "$dir")
@@ -801,11 +818,12 @@ restore_file() {
 		fi
 		if [ "$same" -ge "$settle" ]; then
 			settled="$last"
+			settled_file="$a $b"
 			break
 		fi
 		live
 		i=$((i + 1))
-		sleep "$pause"
+		snooze "$pause"
 	done
 	live
 	if ! [ -f "$1" ] || [ -L "$1" ]; then
@@ -824,14 +842,20 @@ restore_file() {
 			t="$1.lg-debloat"
 			m=$(mode "$1")
 			o=$(owner "$1")
-			live
-			if [ "$(mtime "$dir") $(mtime "$1") $(fingerprint "$1")" != "$settled" ]; then
-				log "$(basename "$1"): still changing, nothing done"
-			elif rm -f "$t" && printf '%s\n' "$3" >"$t" && chmod "$m" "$t" && chown "$o" "$t" && mv -f "$t" "$1"; then
-				log "$(basename "$1"): restored"
-			else
+			if ! rm -f "$t" || ! printf '%s\n' "$3" >"$t" || ! chmod "$m" "$t" || ! chown "$o" "$t"; then
 				rm -f "$t"
 				log "$(basename "$1"): write failed"
+			else
+				live
+				if [ "$(mtime "$1") $(fingerprint "$1")" != "$settled_file" ]; then
+					rm -f "$t"
+					log "$(basename "$1"): still changing, nothing done"
+				elif mv -f "$t" "$1"; then
+					log "$(basename "$1"): restored"
+				else
+					rm -f "$t"
+					log "$(basename "$1"): write failed"
+				fi
 			fi
 		fi
 	fi
@@ -865,6 +889,8 @@ def boot_hook(changes):
         "",
         HOOK_BODY,
         "(",
+        "\t# Defer exit until any foreground write finishes; wake sleep immediately.",
+        '\ttrap \'stop=1; [ -n "$slp" ] && kill "$slp" 2>/dev/null\' TERM',
         "\tpid=$(sh -c 'echo $PPID')",
         '\tcase "$pid" in "" | *[!0-9]*) exit 1 ;; esac',
         '\tif ! printf \'%s\\n\' "$pid" >"$pidfile.tmp" || ! mv -f "$pidfile.tmp" "$pidfile"; then',
@@ -886,7 +912,7 @@ def boot_hook(changes):
             '\t\tluna_ok "$policies" && printf \'%s\\n\' "$policies" | canon | grep -q \'"applications":\\[{\' && break',
             "\t\tlive",
             "\t\ti=$((i + 1))",
-            "\t\tsleep 3",
+            "\t\tsnooze 3",
             "\tdone",
             '\tif [ "$i" -lt 80 ]; then',
         ]
@@ -960,7 +986,7 @@ def install_hook(device, state, path, dry_run=False):
             + HOOK_PATH
             + "; inspect or remove it first"
         )
-    if current == script:
+    if current == script and device.remote.hook_executable():
         if not dry_run and (
             change.get("status") != "applied" or "previous" in change
         ):
@@ -1179,10 +1205,13 @@ def main():
                 for change in state["changes"]:
                     expected = (
                         change["after"]
-                        if change.get("status") == "applied"
+                        if change.get("status") in ("pending", "applied")
                         else change["before"]
                     )
-                    matches = device.read(change) == expected
+                    matches = (
+                        change.get("status") != "pending"
+                        and device.read(change) == expected
+                    )
                     print("MATCH" if matches else "DRIFT", change["label"])
                     drift |= not matches
                     if not matches and change.get("status") in ("pending", "applied"):

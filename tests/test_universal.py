@@ -40,6 +40,7 @@ class Remote:
         self.fail_setting = False
         self.hook = None
         self.hook_dir = True
+        self.hook_exec = True
         self.hook_stuck = False
 
     def list_blocks(self):
@@ -59,6 +60,9 @@ class Remote:
     def read_hook(self):
         return self.hook
 
+    def hook_executable(self):
+        return self.hook is not None and self.hook_exec
+
     def remove_hook(self):
         if self.hook_stuck:
             raise m.Failure("Cannot stop a running start-up hook; no values restored")
@@ -68,6 +72,8 @@ class Remote:
             self.remove_hook()
         self.writes.append(("hook", value))
         self.hook = value
+        if value is not None:
+            self.hook_exec = True
 
     def luna(self, uri, payload):
         method = uri.rsplit("/", 1)[1]
@@ -790,6 +796,11 @@ esac
                 self.assertTrue(m.install_hook(d, state, path))
             self.assertEqual(r.hook, old_script)
             self.assertNotIn("previous", json.loads(path.read_text())["changes"][-1])
+            # Losing the executable bit means the hook is not current and must be rewritten.
+            r.hook_exec = False
+            with self.quiet():
+                self.assertTrue(m.install_hook(d, state, path))
+            self.assertTrue(r.hook_exec)
             # Even when the script file is already absent, remove_hook must confirm worker stop,
             # and reapply must not reinstall the hook.
             r.hook = None
