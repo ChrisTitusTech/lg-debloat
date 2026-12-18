@@ -592,6 +592,7 @@ class Universal(unittest.TestCase):
 
     STUB = r"""
 hook="$T/hook"
+pidfile="$T/pid"
 logfile="$T/log"
 settle=2
 limit=20
@@ -606,7 +607,7 @@ echo "$3 $4" >>"$T/calls"
 	*setPreloadPolicy)
 		if [ "$(cat "$T/set_ok")" = true ]; then
 			sed 's/"isEnabled":true/"isEnabled":false/' "$T/policies" >"$T/policies.new" && mv "$T/policies.new" "$T/policies"
-			echo '{"returnValue":true}'
+			printf '%s\n' "${SET_REPLY:-{\"returnValue\":true}}"
 		else
 			echo '{"returnValue":false}'
 		fi
@@ -637,7 +638,7 @@ esac
 
     def test_hook_compare_keeps_json_strings_and_ignores_formatting(self):
         script = m.boot_hook(m.plan(m.Device(Remote()))[0])
-        text = '{ "a": "x y", "b": [1, 2], "c": "Say \\"hi\\" now", "d": "ü" }'
+        text = '{ "a": "x y",\r\n  "b": [1, 2],\r\n  "c": "Say \\"hi\\" now",\r\n  "d": "ü" }\r\n'
         run, _ = self.run_hook_functions(
             script, 'printf %s "$TEXT" | canon\n', TEXT=text
         )
@@ -709,6 +710,74 @@ esac
         run, t = self.run_hook_functions(script, setup + call, LISTED=absent, SET_OK="true")
         self.assertIn("com.webos.app.browser: unexpected policy, left untouched", self.logged(t))
         self.assertEqual(setters(t), 0)
+        # Whitespace in setter returnValue is accepted.
+        run, t = self.run_hook_functions(
+            script, setup + call, LISTED=listed, SET_OK="true", SET_REPLY='{"returnValue": true}'
+        )
+        self.assertIn("com.webos.app.browser: restored", self.logged(t))
+        # Readback without top-level returnValue:true is not confirmed.
+        bad = '{"returnValue":false,"applications":[{"id":"com.webos.app.browser","isEnabled":false,"returnValue":true}]}'
+        run, t = self.run_hook_functions(script, setup + call, LISTED=bad, SET_OK="true")
+        self.assertIn("com.webos.app.browser: not confirmed", self.logged(t))
+        self.assertEqual(setters(t), 0)
+        # Fresh policy is read on each call instead of reusing stale $policies.
+        stale_call = '\npolicies=\'{"returnValue":true,"applications":[{"id":"com.webos.app.browser","isEnabled":false}]}\'; preload \'com.webos.app.browser\' true false\n'
+        run, t = self.run_hook_functions(script, setup + stale_call, LISTED=listed, SET_OK="true")
+        self.assertIn("com.webos.app.browser: restored", self.logged(t))
+        self.assertEqual(setters(t), 1)
+        # Hook removal before preload stops without calling setPreloadPolicy.
+        run, t = self.run_hook_functions(
+            script, setup + 'rm -f "$hook"\n(' + call + ")\n", LISTED=listed, SET_OK="true"
+        )
+        self.assertIn("stopped: hook removed", self.logged(t))
+        self.assertEqual(setters(t), 0)
+
+    def test_hook_interrupted_replacement_and_absent_script_stop_check(self):
+        r = Remote()
+        d = m.Device(r)
+        changes, _ = m.plan(d)
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "journal.json"
+            state = m.apply(d, changes, path, "fixture")
+            with self.quiet():
+                m.install_hook(d, state, path)
+            old_script = r.hook
+            # Simulate an older generator version still installed when replacement fails before write.
+            older = old_script + "# old\n"
+            r.hook = older
+            state["changes"][-1]["after"] = older
+            m.save(path, state)
+            orig_write = r.write_hook
+
+            def fail_write(value):
+                if value is not None:
+                    raise m.Failure("SSH dropped before write")
+                orig_write(value)
+
+            r.write_hook = fail_write
+            with self.assertRaisesRegex(m.Failure, "SSH dropped"):
+                m.install_hook(d, state, path)
+            self.assertEqual(r.hook, older)
+            # Retry recognizes the older installed script and replaces it cleanly.
+            r.write_hook = orig_write
+            with self.quiet():
+                self.assertTrue(m.install_hook(d, state, path))
+            self.assertEqual(r.hook, old_script)
+            self.assertNotIn("previous", json.loads(path.read_text())["changes"][-1])
+            # Even when the script file is already absent, remove_hook must confirm worker stop.
+            r.hook = None
+            r.hook_stuck = True
+            with self.assertRaisesRegex(m.Failure, "Cannot stop"):
+                m.remove_hook(d, state, path)
+            self.assertEqual(
+                json.loads(path.read_text())["changes"][-1]["status"], "applied"
+            )
+            r.hook_stuck = False
+            with self.quiet():
+                m.remove_hook(d, state, path)
+            self.assertEqual(
+                json.loads(path.read_text())["changes"][-1]["status"], "restored"
+            )
 
     def test_generated_hook_is_valid_posix_shell(self):
         r = Remote()
