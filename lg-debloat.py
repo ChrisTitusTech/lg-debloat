@@ -164,7 +164,9 @@ class SSH:
         try:
             # A background master can retain stderr. Use a file, not a PIPE,
             # so subprocess.run does not wait for the master's lifetime to end.
-            with tempfile.TemporaryFile(mode="w+") as diagnostic:
+            with tempfile.TemporaryFile(
+                mode="w+", encoding="utf-8", errors="replace"
+            ) as diagnostic:
                 result = subprocess.run(
                     ["ssh", "-vv"]
                     + self.options
@@ -208,7 +210,9 @@ class SSH:
                      "-o", "KnownHostsCommand=none", "-o", 'UserKnownHostsFile="' + str(pinned) + '"',
                      "-o", "GlobalKnownHostsFile=NUL", "-o", "HostKeyAlias=lg-debloat-pinned",
                      "-o", "UpdateHostKeys=no"]
-        with tempfile.TemporaryFile(mode="w+") as diagnostic:
+        with tempfile.TemporaryFile(
+            mode="w+", encoding="utf-8", errors="replace"
+        ) as diagnostic:
             result = subprocess.run(["ssh", "-vv", "-o", "StrictHostKeyChecking=accept-new"]
                                     + overrides + self.options + [self.target, "true"],
                                     stdout=subprocess.DEVNULL, stderr=diagnostic, timeout=20)
@@ -223,6 +227,7 @@ class SSH:
             ["ssh"] + self.options + extra + [self.target],
             input=data,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             timeout=30,
         )
@@ -233,17 +238,21 @@ class SSH:
         return result.stdout
 
     def run(self, command, data=None):
+        text = not isinstance(data, bytes)
         result = subprocess.run(
             ["ssh"] + self.options + [self.target, command],
             input=data,
-            text=not isinstance(data, bytes),
+            text=text,
+            encoding="utf-8" if text else None,
             capture_output=True,
             timeout=30,
         )
         if result.returncode:
             raise Failure("Remote command failed: " + command.split()[0])
         return (
-            result.stdout if isinstance(result.stdout, str) else result.stdout.decode()
+            result.stdout
+            if isinstance(result.stdout, str)
+            else result.stdout.decode("utf-8")
         )
 
     def __exit__(self, *_):
@@ -616,7 +625,11 @@ def plan(
         if not isinstance(value, bool):
             raise Failure("Requested update blocking is unsupported; no changes made")
         if not value:
-            changes.append(dict(change, before=False, after=True))
+            entry = dict(change, before=False, after=True)
+            sw_update = device.setting("support", "softwareUpdateEnable")
+            if isinstance(sw_update, (bool, str)):
+                entry["software_update_before"] = sw_update
+            changes.append(entry)
         else:
             notes.append("Homebrew update-host blocking is already enabled.")
         notes.append(
@@ -1045,13 +1058,34 @@ def remove_hook(device, state, path, dry_run=False):
         save(path, state)
 
 
+def restore_software_update_setting(device, change, dry_run=False):
+    """Restore support/softwareUpdateEnable if Homebrew toggled it during blockUpdates."""
+    if change["kind"] != "updates" or "software_update_before" not in change:
+        return False
+    original = change["software_update_before"]
+    sw_change = dict(
+        kind="setting",
+        category="support",
+        key="softwareUpdateEnable",
+        label="Restore TV software update setting",
+    )
+    if device.read(sw_change) == original:
+        return False
+    if not dry_run:
+        device.write(sw_change, original)
+        if device.read(sw_change) != original:
+            raise Failure("Restore readback failed: " + sw_change["label"])
+    return True
+
+
 def restore_change(device, change, dry_run=False):
     """Put one journaled value back; True when the TV still differs from it."""
     current = device.read(change)
     if current == change["before"]:
+        sw_pending = restore_software_update_setting(device, change, dry_run)
         if not dry_run:
             change["status"] = "restored"
-        return False
+        return sw_pending
     if current != change["after"]:
         raise Failure(
             "Concurrent change; refusing to overwrite: " + change["label"]
@@ -1060,6 +1094,7 @@ def restore_change(device, change, dry_run=False):
         device.write(change, change["before"])
         if device.read(change) != change["before"]:
             raise Failure("Restore readback failed: " + change["label"])
+        restore_software_update_setting(device, change, dry_run=False)
         change["status"] = "restored"
     return True
 
@@ -1164,7 +1199,7 @@ def main():
                     args.state,
                 )
         else:
-            state = json.loads(Path(args.state).read_text())
+            state = json.loads(Path(args.state).read_text(encoding="utf-8"))
             if state.get("version") != 1 or state.get("binding") != remote.binding:
                 raise Failure("Journal version or verified TV host key does not match")
             if args.action == "restore":

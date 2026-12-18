@@ -3,6 +3,14 @@
 set -eu
 base=/var/lib/lg-debloat/updates
 mkdir -p "$base"
+# Record the prior Homebrew flag once so rollback can restore it accurately.
+if [ ! -f "$base/block-updates.before" ]; then
+	if [ -f /var/luna/preferences/webosbrew_block_updates ]; then
+		printf '%s\n' true >"$base/block-updates.before"
+	else
+		printf '%s\n' false >"$base/block-updates.before"
+	fi
+fi
 # Homebrew consumes this persistent flag before user hooks on subsequent boots.
 touch /var/luna/preferences/webosbrew_block_updates
 if initctl status update | grep -q 'start/running'; then

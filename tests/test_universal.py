@@ -36,6 +36,7 @@ class Remote:
             ("other", "simplinkEnable"): "on",
         }
         self.flag = False
+        self.homebrew_toggles_sw_update = False
         self.writes = []
         self.fail_setting = False
         self.hook = None
@@ -116,6 +117,8 @@ class Remote:
                 self.settings[payload["category"], k] = v
         elif method == "setConfiguration":
             self.flag = payload["blockUpdates"]
+            if self.homebrew_toggles_sw_update:
+                self.settings["support", "softwareUpdateEnable"] = not self.flag
         else:
             raise AssertionError(method)
         return {"returnValue": True}
@@ -991,3 +994,61 @@ esac
                 self.assertTrue(connection.binding)
         self.assertEqual(sum("-M" in c for c in commands), 1)
         self.assertTrue(any("exit" in c for c in commands))
+
+    def test_block_updates_restore_preserves_software_update_setting(self):
+        remote = Remote()
+        remote.settings["support", "softwareUpdateEnable"] = False
+        remote.homebrew_toggles_sw_update = True
+        device = m.Device(remote)
+        changes, _ = m.plan(device, block_updates=True)
+        update_change = next(c for c in changes if c["kind"] == "updates")
+        self.assertIs(update_change["software_update_before"], False)
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state = m.apply(device, changes, state_path, "bind")
+            self.assertTrue(remote.flag)
+            self.assertIs(remote.settings["support", "softwareUpdateEnable"], False)
+            m.restore(device, state, state_path)
+            self.assertFalse(remote.flag)
+            self.assertIs(remote.settings["support", "softwareUpdateEnable"], False)
+
+            # Retry path: blockUpdates already restored, but softwareUpdateEnable still flipped.
+            retry_change = dict(
+                kind="updates",
+                label="Enable Homebrew update-host blocking",
+                before=False,
+                after=True,
+                software_update_before=False,
+                status="applied",
+            )
+            remote.settings["support", "softwareUpdateEnable"] = True
+            self.assertTrue(m.restore_change(device, retry_change, dry_run=True))
+            self.assertTrue(m.restore_change(device, retry_change, dry_run=False))
+            self.assertIs(remote.settings["support", "softwareUpdateEnable"], False)
+            self.assertEqual(retry_change["status"], "restored")
+
+    def test_ssh_uses_utf8_encoding_for_text_commands(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(kwargs)
+            stdout = "привет\n" if kwargs.get("text") else "привет\n".encode("utf-8")
+            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+        ssh = m.SSH("example-tv")
+        try:
+            with patch.object(m.subprocess, "run", side_effect=run):
+                self.assertEqual(ssh.run("luna-send"), "привет\n")
+                self.assertEqual(ssh.run("cat", b"raw"), "привет\n")
+                self.assertEqual(ssh._ssh(["-O", "check"]), "привет\n")
+            self.assertEqual(calls[0]["encoding"], "utf-8")
+            self.assertTrue(calls[0]["text"])
+            self.assertIsNone(calls[1]["encoding"])
+            self.assertFalse(calls[1]["text"])
+            self.assertEqual(calls[2]["encoding"], "utf-8")
+            self.assertTrue(calls[2]["text"])
+        finally:
+            ssh.temp.cleanup()
