@@ -77,7 +77,23 @@ See the [Luma repository](https://github.com/ecklf/lg-luma) for screenshots, com
 python3 lg-debloat.py status --host tv
 ```
 
-Reboot and run `status` again — some preload policies are runtime-only and may reset on reboot. To preview or undo recorded changes:
+Reboot and run `status` again — some preload policies are runtime-only and may reset on reboot.
+
+If `status` then reports `DRIFT` for values the TV put back, restore them from the journal without planning again:
+
+```sh
+python3 lg-debloat.py reapply --host tv
+```
+
+On some TVs the app block list and the preload policies reset on every reboot. To have them restored automatically after each boot, install the start-up hook that the script generates from the journal:
+
+```sh
+python3 lg-debloat.py hook --host tv
+```
+
+The hook needs Homebrew. It includes only file and preload entries already marked `applied`; rerun `hook` after using `reapply` to finish any pending entries. It is recorded in the journal, listed by `status`, and removed by `restore` before the values it protects. Removing it also stops a copy that is still running from the last boot; if that fails, `restore` leaves the values the hook protects unchanged and reports it. On the TV, `/tmp/lg-debloat-hook.log` shows what it did after the last boot.
+
+To preview or undo recorded changes:
 
 ```sh
 python3 lg-debloat.py restore --host tv --dry-run
@@ -89,13 +105,15 @@ python3 lg-debloat.py restore --host tv
 | Option | Purpose |
 | --- | --- |
 | `--profile conservative\|minimal` | Cleanup scope (default: `conservative`). |
-| `--dry-run` | Preview `apply` or `restore` without writing changes. |
+| `--dry-run` | Preview `apply`, `restore`, `reapply`, or `hook` without writing changes. |
 | `--keep APP_ID` | Preserve an app's visibility/preload policy (repeatable). |
 | `--state PATH` | Custom journal path for separate TVs or runs. |
 | `--identity PATH`, `--known-hosts PATH` | Explicit SSH key and trusted-host files. |
 | `--region NAME` | Select a specific regional block-list file when multiple exist. |
 | `--disable-auto-power-sync` | Disable HDMI-linked power control without changing SIMPLINK. |
 | `--block-updates` | Enable Homebrew update-host blocking on reboot (blocks security updates too). |
+| `reapply` | Put back journaled values the TV reset after a reboot; the recorded originals are kept. |
+| `hook`, `hook --remove` | Install or remove a Homebrew start-up hook that restores reset values after each boot. |
 
 ## Testing and reference
 
